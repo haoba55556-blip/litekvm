@@ -31,6 +31,7 @@ public:
   QString fingerprint() const;
   QString name() const;
   void setName(const QString &name);
+  bool save() const;
 
   static QString deviceIdFromPubkey(const uint8_t *pub, size_t len);
   static QString fingerprintFromPubkey(const uint8_t *pub, size_t len);
@@ -40,6 +41,7 @@ private:
   std::array<uint8_t, 64> m_priv{}; // seed in first half
   QString m_deviceId;
   QString m_name = QStringLiteral("this-device");
+  QString m_storagePath;
 };
 
 } // namespace litekvm

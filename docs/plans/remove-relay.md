@@ -8,13 +8,5 @@
 
 relay 代码保留在 git 历史（74f1cb7a4），需要时随时回捞。
 
-## 清理清单
-- [ ] relay/ 目录整个删除（git rm -r relay/）
-- [ ] src/lib/litekvm/RelayLink.h/.cpp 删除 + CMakeLists 移除条目
-- [ ] ProSettingsDialog 移除中继地址/房间令牌两个输入框（保留自启/自动连复选框）
-- [ ] docs/relay-deploy.md 删除
-- [ ] README.md 移除"自部署中继"特性行
-- [ ] LiteKvmController 检查有无 relay 引用，清理
-- [ ] 全量构建 + 测试回归
-- [ ] commit + push origin litekvm/pro
-- [ ] 重打桌面 zip（LiteKVM-Pro-v2.0-norelay.zip）
+## 状态
+中继代码已于 `65d5aea00`（`refactor: remove cross-network relay per user decision`）移除，保留在 git 历史（`74f1cb7a4`）供参考。

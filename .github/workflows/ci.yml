@@ -11,10 +11,12 @@ on:
   push:
     branches:
       - 'litekvm/main'
+      - 'litekvm/pro'
       - 'main'
   pull_request:
     branches:
       - 'litekvm/main'
+      - 'litekvm/pro'
       - 'main'
   workflow_dispatch:
 
@@ -22,7 +24,6 @@ jobs:
   build:
     name: build (${{ matrix.os }} / ${{ matrix.compiler }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: true # TODO(LiteKVM): 流水线调稳后移除
     strategy:
       fail-fast: false
       matrix:
@@ -68,10 +69,13 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev \
             libportal-dev libei-dev
 
-      # ---------- 构建 ----------
+      # ---------- 构建与测试 ----------
 
       - name: Configure
-        run: cmake -B build
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_INSTALLER=OFF
 
       - name: Build
-        run: cmake --build build
+        run: cmake --build build --config Release
+
+      - name: Test
+        run: ctest --test-dir build/src/unittests -C Release --output-on-failure -R "^(EventQueueTests|LiteKvmTests|PairingIntegrationTests|LayoutSyncTests|ProFeatureTests|ClipFileServiceTests|ClipFileTransferTests|ClipboardFileBridgeTests)$"

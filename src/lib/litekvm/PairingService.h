@@ -58,6 +58,8 @@ public:
 Q_SIGNALS:
   // server side
   void pairingStarted(const QString &peerFingerprint);
+  // server side: local-only PIN to display on this machine's screen (never sent over the wire)
+  void pairingCodeReady(const QString &peerFingerprint, const QString &code);
   // client side: challenge received, code derived locally; UI asks the user
   // to type the code displayed on the remote screen
   void pairChallenge(const QString &peerName, const QString &peerFingerprint, const QString &expectedCode);
@@ -88,6 +90,8 @@ private:
   void sendError(QTcpSocket *sock, Error code);
   QString codeFor(QTcpSocket *sock) const;
   void resetSession(QTcpSocket *sock);
+  void recordWrongAttempt(QTcpSocket *sock);
+  void cleanupClientSocket(QTcpSocket *sock);
 
   const DeviceIdentity &m_self;
   TrustStore &m_trust;
@@ -97,7 +101,8 @@ private:
   QMap<QTcpSocket *, QByteArray> m_buffers;
   QMap<QTcpSocket *, NoncePair> m_nonces;
   QMap<QTcpSocket *, QString> m_codes;
-  QMap<QTcpSocket *, int> m_wrongAttempts;
+  QMap<QTcpSocket *, QString> m_peerFingerprints;
+  int m_wrongAttempts = 0;
   QTcpSocket *m_activePeer = nullptr;
   QDateTime m_lockUntil;
 
@@ -106,6 +111,7 @@ private:
   QTcpSocket *m_clientSocket = nullptr;
   QByteArray m_clientNonceA;
   NoncePair m_clientNonces;
+  QString m_clientPeerFp;
   QString m_clientCode;
 };
 

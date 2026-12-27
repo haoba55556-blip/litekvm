@@ -131,6 +131,8 @@ Q_SIGNALS:
   /// AutoConnect 发现可自动连接的已配对设备时触发（最小可用版：直接转发）。
   void autoSessionRequested(const litekvm::DiscoveredPeer &peer);
   void pairChallenge(const QString &peerName, const QString &peerFingerprint, const QString &expectedCode);
+  /// Responder side: remote peer requested pairing; display this 6-digit code locally.
+  void pairingCodeReady(const QString &peerFingerprint, const QString &code);
   void pairingSucceeded(const QString &deviceId, const QString &name);
   void pairingFailed(litekvm::PairingService::Error error);
 

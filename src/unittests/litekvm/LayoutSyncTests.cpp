@@ -95,6 +95,81 @@ private Q_SLOTS:
     auto back = LayoutSync::decodeFrame(frame.mid(2));
     QVERIFY(back.has_value());
     QCOMPARE(back->value("type").toString(), QStringLiteral("PING"));
+
+    // Oversized payload (> 65535 bytes) must be rejected instead of truncating header
+    QJsonObject huge{{"type", "LAYOUT_UPDATE"}, {"pad", QString(70000, QLatin1Char('a'))}};
+    QVERIFY(LayoutSync::encodeFrame(huge).isEmpty());
+  }
+
+  void connectDisconnectAndSyncPeer()
+  {
+    QTemporaryDir dirA, dirB;
+    auto idA = DeviceIdentity::loadOrCreate(dirA.path() + "/id.json");
+    auto idB = DeviceIdentity::loadOrCreate(dirB.path() + "/id.json");
+    QVERIFY(idA.has_value() && idB.has_value());
+
+    LayoutSync nodeA(*idA);
+    LayoutSync nodeB(*idB);
+    QVERIFY(nodeA.start(25911));
+
+    int bUpdates = 0;
+    connect(&nodeB, &LayoutSync::layoutChanged, [&](const ScreenLayout &) { ++bUpdates; });
+
+    nodeB.connectToPeer(QStringLiteral("127.0.0.1"), 25911);
+    QTest::qWait(100);
+
+    ScreenLayout v1;
+    v1.rev = 1;
+    v1.screens = {{idA->deviceId(), 0, 0, 1920, 1080}, {idB->deviceId(), 1920, 0, 1920, 1080}};
+    nodeA.publish(v1);
+
+    QElapsedTimer t;
+    t.start();
+    while (bUpdates == 0 && t.elapsed() < 5000)
+      QTest::qWait(20);
+    QCOMPARE(bUpdates, 1);
+    QCOMPARE(nodeB.lastRev(), qint64(1));
+
+    // Disconnect B cleanly and ensure publishing on A does not crash (UAF regression)
+    nodeB.stop();
+    QTest::qWait(100);
+
+    ScreenLayout v2 = v1;
+    v2.rev = 2;
+    nodeA.publish(v2);
+    QCOMPARE(nodeA.lastRev(), qint64(2));
+
+    nodeA.stop();
+  }
+
+  void trustStoreFiltersUntrustedUpdates()
+  {
+    QTemporaryDir dirA, dirB;
+    auto idA = DeviceIdentity::loadOrCreate(dirA.path() + "/id.json");
+    auto idB = DeviceIdentity::loadOrCreate(dirB.path() + "/id.json");
+    QVERIFY(idA.has_value() && idB.has_value());
+
+    TrustStore trustA(dirA.path() + "/trust.json");
+    LayoutSync nodeA(*idA);
+    nodeA.setTrustStore(&trustA);
+    QVERIFY(nodeA.start(25912));
+
+    LayoutSync nodeB(*idB);
+    nodeB.connectToPeer(QStringLiteral("127.0.0.1"), 25912);
+    QTest::qWait(100);
+
+    ScreenLayout forged;
+    forged.rev = 999;
+    forged.screens = {{idB->deviceId(), 0, 0, 100, 100}};
+    nodeB.publish(forged);
+    QTest::qWait(150);
+
+    // nodeA must ignore the update from unpaired nodeB
+    QCOMPARE(nodeA.lastRev(), qint64(0));
+    QVERIFY(!nodeA.layout().has_value());
+
+    nodeB.stop();
+    nodeA.stop();
   }
 };
 

@@ -23,10 +23,49 @@ namespace litekvm {
 
 namespace {
 
-QString scriptPath()
+QString legacyScriptPath()
 {
   const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
   return dir + QStringLiteral("/litekvm-core-launch.cmd");
+}
+
+bool containsUnsafeBatchChars(const QString &value)
+{
+  for (const QChar ch : value) {
+    const ushort c = ch.unicode();
+    if (c < 0x20 || ch == QLatin1Char('%') || ch == QLatin1Char('!') || ch == QLatin1Char('&') ||
+        ch == QLatin1Char('|') || ch == QLatin1Char('^') || ch == QLatin1Char('<') || ch == QLatin1Char('>')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+QString quoteWindowsArg(const QString &arg)
+{
+  if (!arg.isEmpty() && !arg.contains(QLatin1Char(' ')) && !arg.contains(QLatin1Char('\t')) &&
+      !arg.contains(QLatin1Char('"'))) {
+    return arg;
+  }
+  QString out;
+  out.append(QLatin1Char('"'));
+  int backslashes = 0;
+  for (const QChar ch : arg) {
+    if (ch == QLatin1Char('\\')) {
+      ++backslashes;
+    } else if (ch == QLatin1Char('"')) {
+      out.append(QString(backslashes * 2 + 1, QLatin1Char('\\')));
+      out.append(QLatin1Char('"'));
+      backslashes = 0;
+    } else {
+      out.append(QString(backslashes, QLatin1Char('\\')));
+      backslashes = 0;
+      out.append(ch);
+    }
+  }
+  out.append(QString(backslashes * 2, QLatin1Char('\\')));
+  out.append(QLatin1Char('"'));
+  return out;
 }
 
 int runSchtasks(const QStringList &args, QString *error)
@@ -45,26 +84,31 @@ int runSchtasks(const QStringList &args, QString *error)
 }
 
 #if defined(Q_OS_WIN)
-bool runSchtasksElevated(const QString &parametersText, QString *error)
+bool runElevatedDirect(const QString &exe, const QStringList &args, QString *error)
 {
-  const std::wstring parameters = parametersText.toStdWString();
+  QStringList quoted;
+  quoted.reserve(args.size());
+  for (const QString &arg : args)
+    quoted.append(quoteWindowsArg(arg));
+
+  const std::wstring fileW = QDir::toNativeSeparators(exe).toStdWString();
+  const std::wstring paramsW = quoted.join(QLatin1Char(' ')).toStdWString();
+  const std::wstring dirW = QDir::toNativeSeparators(QFileInfo(exe).absolutePath()).toStdWString();
+
   SHELLEXECUTEINFOW info{};
   info.cbSize = sizeof(info);
-  info.fMask = SEE_MASK_NOCLOSEPROCESS;
+  info.fMask = SEE_MASK_NOASYNC;
   info.lpVerb = L"runas";
-  info.lpFile = L"schtasks.exe";
-  info.lpParameters = parameters.c_str();
+  info.lpFile = fileW.c_str();
+  info.lpParameters = paramsW.c_str();
+  info.lpDirectory = dirW.c_str();
   info.nShow = SW_HIDE;
   if (!ShellExecuteExW(&info)) {
     if (error)
-      *error = QStringLiteral("UAC consent was not granted");
+      *error = QStringLiteral("UAC consent was not granted (error %1)").arg(GetLastError());
     return false;
   }
-  WaitForSingleObject(info.hProcess, 30000);
-  DWORD code = 1;
-  GetExitCodeProcess(info.hProcess, &code);
-  CloseHandle(info.hProcess);
-  return code == 0;
+  return true;
 }
 #endif
 
@@ -87,19 +131,22 @@ bool ElevatedCore::isEnabled()
 void ElevatedCore::setEnabled(bool enabled)
 {
   Settings::setValue(QStringLiteral("litekvm/elevateCore"), enabled);
-  if (!enabled && supported())
+  if (!enabled && supported()) {
+    QFile::remove(legacyScriptPath());
     runSchtasks(deleteTaskArguments(QLatin1String(kTaskName)), nullptr);
+  }
 }
 
 QString ElevatedCore::launcherScript(const QString &exe, const QStringList &args)
 {
+  if (exe.isEmpty() || containsUnsafeBatchChars(exe) || exe.contains(QLatin1Char('"')))
+    return {};
   QString body = QStringLiteral("@echo off\r\n\"%1\"").arg(exe);
   for (const QString &arg : args) {
+    if (containsUnsafeBatchChars(arg))
+      return {};
     body += QLatin1Char(' ');
-    if (arg.contains(QLatin1Char(' ')) || arg.contains(QLatin1Char('"')))
-      body += QLatin1Char('"') + QString(arg).replace(QLatin1Char('"'), QStringLiteral("\\\"")) + QLatin1Char('"');
-    else
-      body += arg;
+    body += quoteWindowsArg(arg);
   }
   body += QStringLiteral("\r\n");
   return body;
@@ -150,45 +197,27 @@ bool ElevatedCore::launch(const QString &exe, const QStringList &args, QString *
     return false;
   }
 
-  const QString path = scriptPath();
-  QDir().mkpath(QFileInfo(path).absolutePath());
-  QFile file(path);
-  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+  const QFileInfo exeInfo(exe);
+  if (exe.isEmpty() || !exeInfo.exists() || !exeInfo.isFile()) {
     if (error)
-      *error = QStringLiteral("cannot write %1").arg(path);
+      *error = QStringLiteral("core executable not found: %1").arg(exe);
     return false;
   }
-  file.write(launcherScript(exe, args).toUtf8());
-  file.close();
 
-  // The task already points at this script, so a later start only rewrites
-  // the script and /Run. /Create (which needs consent) runs when /Run fails
-  // because the task is not registered yet.
-  if (runSchtasks(runTaskArguments(QLatin1String(kTaskName)), nullptr) == 0)
-    return true;
+  // Never execute a /RL HIGHEST scheduled task pointing at a user-writable
+  // script in %APPDATA% (local privilege escalation / UAC bypass). Clean up any
+  // legacy script left by older builds and launch the executable directly via
+  // UAC consent instead (or use daemon/service mode for unattended elevation).
+  QFile::remove(legacyScriptPath());
 
-  QString createError;
-  if (runSchtasks(createTaskArguments(QLatin1String(kTaskName), path), &createError) != 0) {
 #if defined(Q_OS_WIN)
-    // Registering /RL HIGHEST from a normal process is denied. One UAC prompt
-    // creates the task; later /Run calls do not ask again.
-    const QString elevated =
-        QStringLiteral("/Create /F /TN %1 /SC ONCE /ST 00:00 /RL HIGHEST /IT /TR \"cmd.exe /c \\\"%2\\\"\"")
-            .arg(QLatin1String(kTaskName), path);
-    if (!runSchtasksElevated(elevated, &createError)) {
-      if (error)
-        *error = createError.isEmpty() ? QStringLiteral("schtasks /Create failed") : createError;
-      return false;
-    }
+  return runElevatedDirect(exeInfo.absoluteFilePath(), args, error);
 #else
-    if (error)
-      *error = createError;
-    return false;
+  (void)args;
+  if (error)
+    *error = QStringLiteral("elevated core launch is only available on Windows");
+  return false;
 #endif
-  }
-  if (runSchtasks(runTaskArguments(QLatin1String(kTaskName)), error) != 0)
-    return false;
-  return true;
 }
 
 bool ElevatedCore::endRunningTask()

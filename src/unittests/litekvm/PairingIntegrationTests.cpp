@@ -44,7 +44,7 @@ private Q_SLOTS:
 
     PairingService server(*serverNode.identity, *serverNode.store);
     PairingService client(*clientNode.identity, *clientNode.store);
-    QVERIFY(server.listen(25901)); // default port; loopback only in test env
+    QVERIFY(server.listen(35901)); // test-only port to avoid colliding with a running LiteKVM instance
 
     // captured signals
     QString challengeCode;
@@ -80,7 +80,7 @@ private Q_SLOTS:
     target.deviceId = serverNode.identity->deviceId();
     target.name = serverNode.identity->name();
     target.host = QStringLiteral("127.0.0.1");
-    target.port = 25901;
+    target.port = 35901;
     client.pairWith(target);
 
     // spin the event loop while background signals fire
@@ -107,7 +107,7 @@ private Q_SLOTS:
 
     PairingService server(*serverNode.identity, *serverNode.store);
     PairingService client(*clientNode.identity, *clientNode.store);
-    QVERIFY(server.listen(25902));
+    QVERIFY(server.listen(35902));
 
     QSemaphore challengeSeen;
     connect(&client, &PairingService::pairChallenge, [&] { challengeSeen.release(); });
@@ -121,7 +121,7 @@ private Q_SLOTS:
     DiscoveredPeer target;
     target.deviceId = serverNode.identity->deviceId();
     target.host = QStringLiteral("127.0.0.1");
-    target.port = 25902;
+    target.port = 35902;
     client.pairWith(target);
     QElapsedTimer t1;
     t1.start();
@@ -152,7 +152,7 @@ private Q_SLOTS:
 
     PairingService server(*serverNode.identity, *serverNode.store);
     PairingService client(*clientNode.identity, *clientNode.store);
-    QVERIFY(server.listen(25903));
+    QVERIFY(server.listen(35903));
 
     QSemaphore challengeSeen;
     connect(&client, &PairingService::pairChallenge, [&] { challengeSeen.release(); });
@@ -167,7 +167,7 @@ private Q_SLOTS:
     DiscoveredPeer target;
     target.deviceId = serverNode.identity->deviceId();
     target.host = QStringLiteral("127.0.0.1");
-    target.port = 25903;
+    target.port = 35903;
     client.pairWith(target);
     QElapsedTimer t1;
     t1.start();
@@ -199,6 +199,125 @@ private Q_SLOTS:
     while (rateLimited.available() == 0 && t3.elapsed() < 10000)
       QTest::qWait(100);
     QVERIFY(rateLimited.available() > 0);
+  }
+
+  void challengeDoesNotLeakPinOverWire()
+  {
+    Node serverNode, clientNode;
+    QVERIFY(serverNode.init());
+    QVERIFY(clientNode.init());
+
+    PairingService server(*serverNode.identity, *serverNode.store);
+    QVERIFY(server.listen(35904));
+
+    QString serverLocalCode;
+    connect(&server, &PairingService::pairingCodeReady, [&](const QString &, const QString &code) {
+      serverLocalCode = code;
+    });
+
+    QTcpSocket raw;
+    raw.connectToHost(QStringLiteral("127.0.0.1"), 35904);
+    QVERIFY(raw.waitForConnected(5000));
+
+    const QByteArray nonce = randomNonce(32);
+    const QJsonObject req{
+        {"type", "PAIR_REQUEST"},
+        {"proto", "v1"},
+        {"nonce_a", QString::fromUtf8(nonce.toHex())},
+        {"fp_a", clientNode.identity->fingerprint()},
+        {"device_id", clientNode.identity->deviceId()},
+    };
+    const QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact);
+    QByteArray frame;
+    frame.append(char((payload.size() >> 8) & 0xFF));
+    frame.append(char(payload.size() & 0xFF));
+    frame.append(payload);
+    raw.write(frame);
+    raw.flush();
+
+    QElapsedTimer timer;
+    timer.start();
+    while (raw.bytesAvailable() < 2 && timer.elapsed() < 5000)
+      QTest::qWait(20);
+    QVERIFY(raw.bytesAvailable() >= 2);
+    const QByteArray hdr = raw.read(2);
+    const int len = (quint8(hdr[0]) << 8) | quint8(hdr[1]);
+    while (raw.bytesAvailable() < len && timer.elapsed() < 5000)
+      QTest::qWait(20);
+    const QJsonObject reply = QJsonDocument::fromJson(raw.read(len)).object();
+    QCOMPARE(reply.value("type").toString(), QStringLiteral("PAIR_CHALLENGE"));
+    QVERIFY(!reply.contains("code"));
+    QCOMPARE(serverLocalCode.size(), 6);
+  }
+
+  void disconnectClearsActivePeerAndReconnectCannotBypassRateLimit()
+  {
+    Node serverNode, clientNode;
+    QVERIFY(serverNode.init());
+    QVERIFY(clientNode.init());
+
+    PairingService server(*serverNode.identity, *serverNode.store);
+    QVERIFY(server.listen(35905));
+
+    // Client 1 starts pairing and disconnects mid-flight -> server must not stay BUSY
+    {
+      PairingService c1(*clientNode.identity, *clientNode.store);
+      QSemaphore challengeSeen;
+      connect(&c1, &PairingService::pairChallenge, [&] { challengeSeen.release(); });
+      DiscoveredPeer target;
+      target.deviceId = serverNode.identity->deviceId();
+      target.host = QStringLiteral("127.0.0.1");
+      target.port = 35905;
+      c1.pairWith(target);
+      QElapsedTimer t;
+      t.start();
+      while (challengeSeen.available() == 0 && t.elapsed() < 5000)
+        QTest::qWait(20);
+      QVERIFY(challengeSeen.available() > 0);
+      c1.cancelPairing();
+      QTest::qWait(100);
+    }
+
+    // Reconnecting across separate sockets still counts toward the 5-attempt lockout
+    bool sawRateLimited = false;
+    for (int i = 0; i < 6 && !sawRateLimited; ++i) {
+      PairingService c(*clientNode.identity, *clientNode.store);
+      QSemaphore gotChallenge;
+      QSemaphore gotFailure;
+      PairingService::Error err = PairingService::Error::Timeout;
+      connect(&c, &PairingService::pairChallenge, [&] { gotChallenge.release(); });
+      connect(&c, &PairingService::pairingFailed, [&](PairingService::Error e) {
+        err = e;
+        gotFailure.release();
+      });
+
+      DiscoveredPeer target;
+      target.deviceId = serverNode.identity->deviceId();
+      target.host = QStringLiteral("127.0.0.1");
+      target.port = 35905;
+      c.pairWith(target);
+
+      QElapsedTimer t;
+      t.start();
+      while (!gotChallenge.available() && !gotFailure.available() && t.elapsed() < 5000)
+        QTest::qWait(20);
+      if (gotFailure.available()) {
+        QVERIFY2(err != PairingService::Error::Busy, "server stuck in BUSY after disconnect");
+        if (err == PairingService::Error::RateLimited)
+          sawRateLimited = true;
+        break;
+      }
+      QVERIFY(gotChallenge.available() > 0);
+      c.submitPairCode(QStringLiteral("000000"));
+      t.restart();
+      while (!gotFailure.available() && t.elapsed() < 5000)
+        QTest::qWait(20);
+      QVERIFY(gotFailure.available() > 0);
+      QVERIFY2(err != PairingService::Error::Busy, "server stuck in BUSY after disconnect");
+      if (err == PairingService::Error::RateLimited)
+        sawRateLimited = true;
+    }
+    QVERIFY(sawRateLimited);
   }
 };
 

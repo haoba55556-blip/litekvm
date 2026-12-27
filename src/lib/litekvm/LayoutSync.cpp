@@ -16,14 +16,27 @@ namespace litekvm {
 
 namespace {
 constexpr int kFrameHeaderBytes = 2;
-constexpr int kMaxFrameSize = 256 * 1024;
+constexpr int kMaxFrameSize = 65535; // max representable by 2-byte big-endian header
 constexpr qint64 kHeartbeatMs = 10'000;
+
+bool shouldAcceptLayout(const ScreenLayout &incoming, const std::optional<ScreenLayout> &current)
+{
+  if (!current)
+    return incoming.rev >= 0;
+  if (incoming.rev > current->rev)
+    return true;
+  // Deterministic tie-breaker for concurrent edits at the same rev (avoids split-brain).
+  return incoming.rev == current->rev && incoming.updatedBy > current->updatedBy;
+}
 } // namespace
 
 QByteArray LayoutSync::encodeFrame(const QJsonObject &obj)
 {
   const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+  if (payload.isEmpty() || payload.size() > kMaxFrameSize)
+    return {};
   QByteArray frame;
+  frame.reserve(kFrameHeaderBytes + payload.size());
   frame.append(char((payload.size() >> 8) & 0xFF));
   frame.append(char(payload.size() & 0xFF));
   frame.append(payload);
@@ -59,8 +72,12 @@ std::optional<ScreenLayout> LayoutSync::layoutFromJson(const QJsonObject &obj)
   if (obj.value("type").toString() != QLatin1String("LAYOUT_UPDATE"))
     return std::nullopt;
 
+  const QJsonValue revVal = obj.value("rev");
+  if (!revVal.isDouble())
+    return std::nullopt;
+
   ScreenLayout out;
-  out.rev = qint64(obj.value("rev").toDouble());
+  out.rev = revVal.toInteger(-1);
   out.updatedBy = obj.value("updated_by").toString();
 
   const auto arr = obj.value("screens").toArray();
@@ -84,26 +101,58 @@ LayoutSync::LayoutSync(const DeviceIdentity &self, QObject *parent) : QObject(pa
 {
 }
 
+void LayoutSync::setTrustStore(const TrustStore *trust)
+{
+  m_trust = trust;
+}
+
+void LayoutSync::attachPeerSocket(QTcpSocket *sock)
+{
+  m_peers.insert(sock);
+  connect(sock, &QTcpSocket::readyRead, this, &LayoutSync::onReadyRead, Qt::UniqueConnection);
+  connect(sock, &QTcpSocket::disconnected, this, [this, sock] {
+    m_peers.remove(sock);
+    m_buffers.remove(sock);
+    sock->deleteLater();
+  });
+}
+
+void LayoutSync::onNewConnection()
+{
+  while (m_server.hasPendingConnections()) {
+    QTcpSocket *sock = m_server.nextPendingConnection();
+    if (!sock)
+      continue;
+    attachPeerSocket(sock);
+    if (m_layout) {
+      const QByteArray frame = encodeFrame(layoutToJson(*m_layout));
+      if (!frame.isEmpty())
+        sock->write(frame);
+    }
+  }
+}
+
 bool LayoutSync::start(quint16 port)
 {
-  connect(&m_server, &QTcpServer::newConnection, this, [this] {
-    while (m_server.hasPendingConnections()) {
-      QTcpSocket *sock = m_server.nextPendingConnection();
-      if (!sock)
-        continue;
-      connect(sock, &QTcpSocket::readyRead, this, &LayoutSync::onReadyRead);
-      connect(sock, &QTcpSocket::disconnected, sock, &QTcpSocket::deleteLater);
-      m_peers.insert(sock);
-    }
-  });
-  return m_server.listen(QHostAddress::AnyIPv4, port);
+  connect(&m_server, &QTcpServer::newConnection, this, &LayoutSync::onNewConnection, Qt::UniqueConnection);
+  if (!m_server.listen(QHostAddress::AnyIPv4, port))
+    return false;
+  startHeartbeat();
+  return true;
 }
 
 void LayoutSync::stop()
 {
   m_server.close();
-  for (auto *s : m_peers)
+  if (m_heartbeat)
+    m_heartbeat->stop();
+  const auto peers = m_peers;
+  m_peers.clear();
+  m_buffers.clear();
+  for (auto *s : peers) {
     s->disconnectFromHost();
+    s->deleteLater();
+  }
 }
 
 void LayoutSync::connectToPeer(const QString &host, quint16 port)
@@ -111,11 +160,19 @@ void LayoutSync::connectToPeer(const QString &host, quint16 port)
   auto *sock = new QTcpSocket(this);
   sock->setProxy(QNetworkProxy::NoProxy); // 局域网直连，绕过系统代理
   connect(sock, &QTcpSocket::connected, this, [this, sock] {
-    m_peers.insert(sock);
+    attachPeerSocket(sock);
     // bring the newcomer up to date immediately
-    if (m_layout)
-      sock->write(encodeFrame(layoutToJson(*m_layout)));
+    if (m_layout) {
+      const QByteArray frame = encodeFrame(layoutToJson(*m_layout));
+      if (!frame.isEmpty())
+        sock->write(frame);
+    }
     startHeartbeat();
+  });
+  connect(sock, &QTcpSocket::disconnected, this, [this, sock] {
+    m_peers.remove(sock);
+    m_buffers.remove(sock);
+    sock->deleteLater();
   });
   sock->connectToHost(host, port);
 }
@@ -129,37 +186,41 @@ void LayoutSync::publish(ScreenLayout layout)
   broadcast(layoutToJson(layout));
 }
 
-void LayoutSync::applyIncoming(const ScreenLayout &incoming)
+bool LayoutSync::applyIncoming(const ScreenLayout &incoming)
 {
-  if (incoming.rev > m_lastRev) {
-    m_layout = incoming;
-    m_lastRev = incoming.rev;
-    Q_EMIT layoutChanged(*m_layout);
-  }
+  if (!shouldAcceptLayout(incoming, m_layout))
+    return false;
+  m_layout = incoming;
+  m_lastRev = incoming.rev;
+  Q_EMIT layoutChanged(*m_layout);
+  return true;
 }
 
-void LayoutSync::broadcast(const QJsonObject &msg)
+void LayoutSync::broadcast(const QJsonObject &msg, QTcpSocket *exclude)
 {
   const QByteArray frame = encodeFrame(msg);
+  if (frame.isEmpty())
+    return;
   for (auto *sock : std::as_const(m_peers)) {
-    if (sock->state() == QAbstractSocket::ConnectedState)
+    if (sock != exclude && sock->state() == QAbstractSocket::ConnectedState)
       sock->write(frame);
   }
 }
 
 void LayoutSync::startHeartbeat()
 {
-  if (m_heartbeat)
-    return;
-  m_heartbeat = new QTimer(this);
-  connect(m_heartbeat, &QTimer::timeout, this, [this] {
-    static const QByteArray ping = [] { return encodeFrame(QJsonObject{{"type", "PING"}}); }();
-    for (auto *sock : std::as_const(m_peers)) {
-      if (sock->state() == QAbstractSocket::ConnectedState)
-        sock->write(ping);
-    }
-  });
-  m_heartbeat->start(kHeartbeatMs);
+  if (!m_heartbeat) {
+    m_heartbeat = new QTimer(this);
+    connect(m_heartbeat, &QTimer::timeout, this, [this] {
+      static const QByteArray ping = [] { return encodeFrame(QJsonObject{{"type", "PING"}}); }();
+      for (auto *sock : std::as_const(m_peers)) {
+        if (sock->state() == QAbstractSocket::ConnectedState)
+          sock->write(ping);
+      }
+    });
+  }
+  if (!m_heartbeat->isActive())
+    m_heartbeat->start(kHeartbeatMs);
 }
 
 void LayoutSync::onReadyRead()
@@ -175,7 +236,7 @@ void LayoutSync::onReadyRead()
     if (buf.size() < kFrameHeaderBytes)
       return;
     const int len = (quint8(buf[0]) << 8) | quint8(buf[1]);
-    if (len > kMaxFrameSize) {
+    if (len <= 0 || len > kMaxFrameSize) {
       sock->disconnectFromHost();
       return;
     }
@@ -189,21 +250,34 @@ void LayoutSync::onReadyRead()
     if (!msg)
       continue;
 
-    if (msg->value("type") == QLatin1String("LAYOUT_UPDATE")) {
+    const QString type = msg->value("type").toString();
+    if (type == QLatin1String("PING")) {
+      const QByteArray pong = encodeFrame(QJsonObject{{"type", "PONG"}});
+      if (!pong.isEmpty())
+        sock->write(pong);
+      continue;
+    }
+
+    if (type == QLatin1String("LAYOUT_UPDATE")) {
       auto incoming = layoutFromJson(*msg);
       if (!incoming)
         continue;
-      const bool newer = incoming->rev > m_lastRev;
-      applyIncoming(*incoming);
-      if (!newer && m_layout && m_lastRev > incoming->rev) {
+      // When a trust store is attached, ignore updates claiming to originate
+      // from an unpaired device. (Note: strong wire authentication still
+      // requires mutual TLS / signed frames.)
+      if (m_trust && incoming->updatedBy != m_self.deviceId() && !m_trust->contains(incoming->updatedBy))
+        continue;
+      const bool accepted = applyIncoming(*incoming);
+      if (accepted) {
+        // flood to other peers (skip sender to avoid echo)
+        broadcast(layoutToJson(*m_layout), sock);
+      } else if (m_layout && m_layout->rev > incoming->rev) {
         // we have a newer copy — feed it back so the sender converges
-        sock->write(encodeFrame(layoutToJson(*m_layout)));
-      } else if (newer) {
-        // flood to other peers (dedup by rev: they ignore stale)
-        broadcast(layoutToJson(*m_layout));
+        const QByteArray frame = encodeFrame(layoutToJson(*m_layout));
+        if (!frame.isEmpty())
+          sock->write(frame);
       }
     }
-    // PING/PONG need no action; TCP keepalive is enough at this scale
   }
 }
 

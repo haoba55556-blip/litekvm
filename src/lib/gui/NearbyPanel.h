@@ -50,6 +50,7 @@ private:
 
 private Q_SLOTS:
   void onPairClicked();
+  void onPairingCodeReady(const QString &fingerprint, const QString &code);
   void onPairChallenge(const QString &peerName, const QString &fingerprint, const QString &code);
   void onPairingSucceeded(const QString &deviceId, const QString &name);
   void onPairingFailed(litekvm::PairingService::Error error);

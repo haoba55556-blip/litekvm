@@ -12,6 +12,8 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
+#include <QSaveFile>
 #include <QSettings>
 #include <QSysInfo>
 #include <QtGlobal>
@@ -102,10 +104,13 @@ std::optional<DeviceIdentity> DeviceIdentity::loadOrCreate(const QString &storag
   QFile file(dir);
 
   DeviceIdentity id;
+  id.m_storagePath = dir;
 
   if (file.exists() && file.open(QIODevice::ReadOnly)) {
-    const QJsonObject obj = QJsonDocument::fromJson(file.readAll()).object();
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &err);
     file.close();
+    const QJsonObject obj = (err.error == QJsonParseError::NoError && doc.isObject()) ? doc.object() : QJsonObject{};
     const bool havePub = unB64(obj.value("pubkey").toString(), id.m_pub.data(), id.m_pub.size());
     const bool havePriv = unB64(obj.value("privkey").toString(), id.m_priv.data(), 32);
     if (havePub && havePriv) {
@@ -123,9 +128,13 @@ std::optional<DeviceIdentity> DeviceIdentity::loadOrCreate(const QString &storag
             id.m_name = hostName;
             QJsonObject rewritten = obj;
             rewritten.insert("name", id.m_name);
-            if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-              file.write(QJsonDocument(rewritten).toJson(QJsonDocument::Compact));
-              file.close();
+            QSaveFile save(dir);
+            if (save.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+              const QByteArray bytes = QJsonDocument(rewritten).toJson(QJsonDocument::Compact);
+              if (save.write(bytes) == bytes.size())
+                save.commit();
+              else
+                save.cancelWriting();
             }
           }
         }
@@ -160,10 +169,14 @@ std::optional<DeviceIdentity> DeviceIdentity::loadOrCreate(const QString &storag
   // ensure directory exists
   const QFileInfo fi(dir);
   QDir().mkpath(fi.absolutePath());
-  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+  QSaveFile save(dir);
+  if (!save.open(QIODevice::WriteOnly | QIODevice::Truncate))
     return std::nullopt;
-  file.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
-  file.close();
+  const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+  if (save.write(bytes) != bytes.size() || !save.commit()) {
+    save.cancelWriting();
+    return std::nullopt;
+  }
 
 #ifdef Q_OS_WIN
   // best-effort DPAPI would be nicer; restrict perms via Qt is not available.
@@ -194,6 +207,27 @@ QString DeviceIdentity::name() const
 void DeviceIdentity::setName(const QString &name)
 {
   m_name = name;
+}
+
+bool DeviceIdentity::save() const
+{
+  const QString path = m_storagePath.isEmpty() ? QString::fromUtf8(signKeypath()) : m_storagePath;
+  QJsonObject obj;
+  obj.insert("pubkey", QString::fromLatin1(b64(m_pub.data(), m_pub.size())));
+  obj.insert("privkey", QString::fromLatin1(b64(m_priv.data(), 32)));
+  obj.insert("device_id", m_deviceId);
+  obj.insert("name", m_name);
+
+  QDir().mkpath(QFileInfo(path).absolutePath());
+  QSaveFile saveFile(path);
+  if (!saveFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    return false;
+  const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+  if (saveFile.write(bytes) != bytes.size()) {
+    saveFile.cancelWriting();
+    return false;
+  }
+  return saveFile.commit();
 }
 
 } // namespace litekvm

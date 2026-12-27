@@ -76,6 +76,7 @@ LiteKvmController::LiteKvmController(QObject *parent) : QObject(parent)
   connect(m_discovery, &litekvm::DiscoveryService::peerUpdated, this, &LiteKvmController::peerUpdated);
   connect(m_discovery, &litekvm::DiscoveryService::peerOffline, this, &LiteKvmController::peerOffline);
 
+  connect(m_pairing, &litekvm::PairingService::pairingCodeReady, this, &LiteKvmController::pairingCodeReady);
   connect(m_pairing, &litekvm::PairingService::pairChallenge, this, &LiteKvmController::pairChallenge);
   connect(m_pairing, &litekvm::PairingService::pairingSucceeded, this, [this](const QString &id, const QString &name) {
     m_advertiser->setState(litekvm::MdnsAdvertiser::PeerState::Pairable);
@@ -106,7 +107,15 @@ QString LiteKvmController::deviceName() const
 
 void LiteKvmController::setDeviceName(const QString &name)
 {
-  // identity rename persists on next save; discovery TXT refreshes via announce
+  const QString trimmed = name.trimmed();
+  if (!m_identity || trimmed.isEmpty() || m_identity->name() == trimmed)
+    return;
+  m_identity->setName(trimmed);
+  m_identity->save();
+  if (m_advertiser) {
+    m_advertiser->stop();
+    m_advertiser->start(*m_identity, 25901);
+  }
 }
 
 void LiteKvmController::setAutoConnectEnabled(bool enabled)

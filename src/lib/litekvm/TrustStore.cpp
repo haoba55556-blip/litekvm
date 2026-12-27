@@ -6,13 +6,16 @@
 #include "TrustStore.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
 #include <QMutexLocker>
+#include <QSaveFile>
 
 namespace litekvm {
 
@@ -71,7 +74,13 @@ bool TrustStore::load()
   if (!f.exists() || !f.open(QIODevice::ReadOnly))
     return false;
 
-  const QJsonArray arr = QJsonDocument::fromJson(f.readAll()).object().value("devices").toArray();
+  QJsonParseError err{};
+  const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+  if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+    qWarning() << "TrustStore: failed to parse" << m_path << err.errorString();
+    return false;
+  }
+  const QJsonArray arr = doc.object().value("devices").toArray();
   for (const auto &v : arr) {
     if (auto e = entryFromJson(v.toObject()))
       m_entries.push_back(*e);
@@ -96,11 +105,15 @@ bool TrustStore::saveUnlocked() const
   root.insert("devices", arr);
 
   QDir().mkpath(QFileInfo(m_path).absolutePath());
-  QFile f(m_path);
+  QSaveFile f(m_path);
   if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
     return false;
-  f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-  return true;
+  const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+  if (f.write(data) != data.size()) {
+    f.cancelWriting();
+    return false;
+  }
+  return f.commit();
 }
 
 bool TrustStore::contains(const QString &deviceId) const
@@ -141,12 +154,14 @@ void TrustStore::upsert(const TrustEntry &entry)
   for (auto &e : m_entries) {
     if (e.deviceId == entry.deviceId) {
       e = entry;
-      saveUnlocked();
+      if (!saveUnlocked())
+        qWarning() << "TrustStore: failed to persist updated entry" << m_path;
       return;
     }
   }
   m_entries.push_back(entry);
-  saveUnlocked();
+  if (!saveUnlocked())
+    qWarning() << "TrustStore: failed to persist new entry" << m_path;
 }
 
 bool TrustStore::remove(const QString &deviceId)
@@ -158,7 +173,8 @@ bool TrustStore::remove(const QString &deviceId)
       m_entries.end()
   );
   if (m_entries.size() != before) {
-    saveUnlocked();
+    if (!saveUnlocked())
+      qWarning() << "TrustStore: failed to persist removal" << m_path;
     return true;
   }
   return false;

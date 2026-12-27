@@ -6,6 +6,7 @@
 #include "PairingService.h"
 
 #include <QNetworkProxy>
+#include <openssl/crypto.h>
 
 namespace litekvm {
 
@@ -14,6 +15,24 @@ constexpr int kFrameHeaderBytes = 2; // big-endian length prefix
 constexpr int kMaxFrameSize = 64 * 1024;
 constexpr int kMaxWrongCodeAttempts = 5;
 constexpr int kLockoutSeconds = 600; // 10 minutes per spec §5
+
+bool constantTimeEquals(const QByteArray &a, const QByteArray &b)
+{
+  return a.size() == b.size() && CRYPTO_memcmp(a.constData(), b.constData(), size_t(a.size())) == 0;
+}
+
+bool isValidFingerprintHex(const QString &fp)
+{
+  if (fp.size() != 16)
+    return false;
+  for (QChar ch : fp) {
+    const ushort c = ch.unicode();
+    const bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!isHex)
+      return false;
+  }
+  return true;
+}
 } // namespace
 
 PairingService::PairingService(const DeviceIdentity &self, TrustStore &trust, QObject *parent)
@@ -25,7 +44,7 @@ PairingService::PairingService(const DeviceIdentity &self, TrustStore &trust, QO
 
 bool PairingService::listen(quint16 port)
 {
-  connect(&m_server, &QTcpServer::newConnection, this, &PairingService::onNewConnection);
+  connect(&m_server, &QTcpServer::newConnection, this, &PairingService::onNewConnection, Qt::UniqueConnection);
   if (!m_server.listen(QHostAddress::AnyIPv4, port)) {
     Q_EMIT errorOccurred(QStringLiteral("listen failed on port %1").arg(port));
     return false;
@@ -36,8 +55,19 @@ bool PairingService::listen(quint16 port)
 void PairingService::stop()
 {
   m_server.close();
-  for (auto *s : m_sessions)
+  const auto sessions = m_sessions;
+  for (auto *s : sessions)
     s->disconnectFromHost();
+  m_activePeer = nullptr;
+  if (m_clientSocket) {
+    auto *sock = m_clientSocket;
+    m_clientSocket = nullptr;
+    m_buffers.remove(sock);
+    sock->disconnectFromHost();
+    sock->deleteLater();
+  }
+  m_clientNonces = {};
+  m_clientCode.clear();
 }
 
 // ---------------------------------------------------------------- server side
@@ -61,7 +91,7 @@ void PairingService::onDisconnected()
   if (!sock)
     return;
   m_buffers.remove(sock);
-  m_nonces.remove(sock);
+  resetSession(sock);
   m_sessions.remove(sock);
   sock->deleteLater();
 }
@@ -129,10 +159,15 @@ void PairingService::handleFrame(QTcpSocket *sock, const QJsonObject &msg)
   const QString type = msg.value("type").toString();
 
   // ---- rate limiting: lockout after N bad codes --------------------------
-  if (m_lockUntil.isValid() && QDateTime::currentDateTimeUtc() < m_lockUntil) {
-    sendError(sock, Error::RateLimited);
-    sock->disconnectFromHost();
-    return;
+  if (m_lockUntil.isValid()) {
+    if (QDateTime::currentDateTimeUtc() < m_lockUntil) {
+      sendError(sock, Error::RateLimited);
+      sock->disconnectFromHost();
+      return;
+    }
+    // lockout expired — reset global attempt counter
+    m_lockUntil = {};
+    m_wrongAttempts = 0;
   }
 
   if (type == QLatin1String("PAIR_REQUEST")) {
@@ -171,16 +206,34 @@ void PairingService::handlePairRequest(QTcpSocket *sock, const QJsonObject &msg)
 
   // B generates its own nonce and derives the shared code
   const QByteArray nonceB = randomNonce(32);
+  if (nonceB.size() != 32) {
+    sendError(sock, Error::Rejected);
+    sock->disconnectFromHost();
+    return;
+  }
 
   // fingerprints: ours + the requester's from the request (fp_a field)
-  const QString fpA = msg.value("fp_a").toString();
+  const QString fpA = msg.value("fp_a").toString().toLower();
+  if (!isValidFingerprintHex(fpA)) {
+    sendError(sock, Error::ProtoMismatch);
+    sock->disconnectFromHost();
+    return;
+  }
   const QString code = derivePairCode(nonceA, nonceB, fpA, m_self.fingerprint());
+  if (code.size() != 6) {
+    sendError(sock, Error::Rejected);
+    sock->disconnectFromHost();
+    return;
+  }
 
   m_nonces[sock] = {nonceA, nonceB};
   m_codes[sock] = code;
-  m_wrongAttempts[sock] = 0;
+  m_peerFingerprints[sock] = fpA;
   m_activePeer = sock;
 
+  // Never send the derived PIN over the wire in PAIR_CHALLENGE — the local UI
+  // displays it via pairingCodeReady(), and the initiator derives it locally
+  // (or receives it out-of-band from the human looking at B's screen).
   QJsonObject reply{
       {"type", "PAIR_CHALLENGE"},
       {"nonce_b", QString::fromUtf8(nonceB.toHex())},
@@ -188,10 +241,24 @@ void PairingService::handlePairRequest(QTcpSocket *sock, const QJsonObject &msg)
       {"name", m_self.name()},
       {"platform", platformString()},
       {"fp_b", m_self.fingerprint()},
-      {"code", code}, // shown to the local user on B's screen by the UI layer
   };
   sendJson(sock, reply);
   Q_EMIT pairingStarted(fpA);
+  Q_EMIT pairingCodeReady(fpA, code);
+}
+
+void PairingService::recordWrongAttempt(QTcpSocket *sock)
+{
+  if (++m_wrongAttempts >= kMaxWrongCodeAttempts) {
+    m_lockUntil = QDateTime::currentDateTimeUtc().addSecs(kLockoutSeconds);
+    Q_EMIT pairingFailed(Error::RateLimited);
+    sendError(sock, Error::RateLimited);
+    resetSession(sock);
+    sock->disconnectFromHost();
+    return;
+  }
+  Q_EMIT pairingFailed(Error::WrongCode);
+  sendError(sock, Error::WrongCode);
 }
 
 void PairingService::handlePairVerify(QTcpSocket *sock, const QJsonObject &msg)
@@ -203,27 +270,17 @@ void PairingService::handlePairVerify(QTcpSocket *sock, const QJsonObject &msg)
     return;
   }
 
-  const QString input = msg.value("code_input").toString();
-  if (input != m_codes.value(sock)) {
-    const int attempts = ++m_wrongAttempts[sock];
-    if (attempts >= kMaxWrongCodeAttempts) {
-      m_lockUntil = QDateTime::currentDateTimeUtc().addSecs(kLockoutSeconds);
-      Q_EMIT pairingFailed(Error::RateLimited);
-      sendError(sock, Error::RateLimited);
-      resetSession(sock);
-      sock->disconnectFromHost();
-      return;
-    }
-    Q_EMIT pairingFailed(Error::WrongCode);
-    sendError(sock, Error::WrongCode);
+  const QByteArray expectedCode = m_codes.value(sock).toUtf8();
+  const QByteArray input = msg.value("code_input").toString().toUtf8();
+  if (!constantTimeEquals(input, expectedCode)) {
+    recordWrongAttempt(sock);
     return;
   }
 
-  // code correct — verify HMAC proof then exchange keys
-  const QByteArray expectedMac = hmacPairVerify(m_codes.value(sock).toUtf8(), nonceIt->first, nonceIt->second);
+  // code correct — verify HMAC proof then validate identity binding & exchange keys
   const QByteArray macA = QByteArray::fromHex(msg.value("hmac_a").toString().toUtf8());
-  if (!verifyPairHmac(macA, m_codes.value(sock).toUtf8(), nonceIt->first, nonceIt->second)) {
-    sendError(sock, Error::WrongCode);
+  if (!verifyPairHmac(macA, expectedCode, nonceIt->first, nonceIt->second)) {
+    recordWrongAttempt(sock);
     return;
   }
 
@@ -236,17 +293,33 @@ void PairingService::handlePairVerify(QTcpSocket *sock, const QJsonObject &msg)
   entry.pairedAt = QDateTime::currentDateTimeUtc();
   entry.lastAddr = sock->peerAddress().toString();
   entry.lastSeen = entry.pairedAt;
-  if (entry.deviceId.isEmpty() || entry.pubkey.isEmpty()) {
+  if (entry.deviceId.isEmpty() || entry.pubkey.size() != 32) {
     sendError(sock, Error::ProtoMismatch);
+    resetSession(sock);
+    sock->disconnectFromHost();
     return;
   }
+
+  // Verify the submitted public key matches the fingerprint bound into the PIN
+  // and the claimed device_id.
+  const auto *pubBytes = reinterpret_cast<const uint8_t *>(entry.pubkey.constData());
+  const QString actualFp = DeviceIdentity::fingerprintFromPubkey(pubBytes, size_t(entry.pubkey.size())).toLower();
+  const QString actualId = DeviceIdentity::deviceIdFromPubkey(pubBytes, size_t(entry.pubkey.size()));
+  if (actualFp != m_peerFingerprints.value(sock) || entry.deviceId != actualId) {
+    sendError(sock, Error::ProtoMismatch);
+    resetSession(sock);
+    sock->disconnectFromHost();
+    return;
+  }
+
   m_trust.upsert(entry);
+  m_wrongAttempts = 0;
 
   const QByteArray pubB64 =
       QByteArray(reinterpret_cast<const char *>(m_self.publicKey().data()), qsizetype(m_self.publicKey().size()))
           .toBase64();
   const QString hmacB =
-      QString::fromUtf8(hmacPairVerify(codeFor(sock).toUtf8(), nonceIt->first, nonceIt->second).toHex());
+      QString::fromUtf8(hmacPairVerify(expectedCode, nonceIt->first, nonceIt->second).toHex());
   QJsonObject accept{
       {"type", "PAIR_ACCEPT"},          {"hmac_b", hmacB},       {"pubkey", QString::fromLatin1(pubB64)},
       {"device_id", m_self.deviceId()}, {"name", m_self.name()}, {"platform", platformString()},
@@ -265,7 +338,7 @@ void PairingService::resetSession(QTcpSocket *sock)
 {
   m_nonces.remove(sock);
   m_codes.remove(sock);
-  m_wrongAttempts.remove(sock);
+  m_peerFingerprints.remove(sock);
   if (m_activePeer == sock)
     m_activePeer = nullptr;
 }
@@ -308,13 +381,42 @@ QString PairingService::platformString()
 
 // ---------------------------------------------------------------- client side
 
+void PairingService::cleanupClientSocket(QTcpSocket *sock)
+{
+  if (!sock)
+    return;
+  m_buffers.remove(sock);
+  if (m_clientSocket == sock) {
+    m_clientSocket = nullptr;
+    m_clientNonces = {};
+    m_clientCode.clear();
+  }
+  sock->deleteLater();
+}
+
 void PairingService::pairWith(const DiscoveredPeer &peer)
 {
+  if (m_clientSocket) {
+    auto *prev = m_clientSocket;
+    m_clientSocket = nullptr;
+    m_buffers.remove(prev);
+    prev->abort();
+    prev->deleteLater();
+  }
+  m_clientNonces = {};
+  m_clientCode.clear();
+
   auto *sock = new QTcpSocket(this);
   sock->setProxy(QNetworkProxy::NoProxy); // 局域网配对直连，绕过系统代理
+  m_clientSocket = sock;
   connect(sock, &QTcpSocket::connected, this, [this, sock] {
     // A → PAIR_REQUEST
     m_clientNonceA = randomNonce(32);
+    if (m_clientNonceA.size() != 32) {
+      Q_EMIT pairingFailed(Error::Rejected);
+      sock->disconnectFromHost();
+      return;
+    }
     QJsonObject req{
         {"type", "PAIR_REQUEST"},
         {"proto", "v1"},
@@ -330,19 +432,33 @@ void PairingService::pairWith(const DiscoveredPeer &peer)
     buf.append(sock->readAll());
     while (buf.size() >= kFrameHeaderBytes) {
       const int len = (quint8(buf[0]) << 8) | quint8(buf[1]);
+      if (len <= 0 || len > kMaxFrameSize) {
+        Q_EMIT pairingFailed(Error::ProtoMismatch);
+        sock->disconnectFromHost();
+        return;
+      }
       if (buf.size() < kFrameHeaderBytes + len)
         return;
       bool ok = false;
       const QJsonObject msg = frameToObj(buf.mid(kFrameHeaderBytes, len), &ok);
       buf.remove(0, kFrameHeaderBytes + len);
-      if (!ok)
-        continue;
+      if (!ok) {
+        Q_EMIT pairingFailed(Error::ProtoMismatch);
+        sock->disconnectFromHost();
+        return;
+      }
       handleClientFrame(sock, msg);
     }
   });
 
-  connect(sock, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
-    Q_EMIT pairingFailed(Error::Timeout);
+  connect(sock, &QTcpSocket::disconnected, this, [this, sock] { cleanupClientSocket(sock); });
+
+  connect(sock, &QTcpSocket::errorOccurred, this, [this, sock](QAbstractSocket::SocketError socketError) {
+    if (socketError == QAbstractSocket::RemoteHostClosedError)
+      return;
+    if (m_clientSocket == sock)
+      Q_EMIT pairingFailed(Error::Timeout);
+    cleanupClientSocket(sock);
   });
 
   m_clientTarget = peer;
@@ -372,12 +488,15 @@ void PairingService::submitPairCode(const QString &code)
 
 void PairingService::cancelPairing()
 {
-  if (m_clientSocket) {
-    m_clientSocket->abort();
-    m_clientSocket->deleteLater();
+  if (auto *sock = m_clientSocket) {
     m_clientSocket = nullptr;
+    m_buffers.remove(sock);
+    sock->abort();
+    sock->deleteLater();
   }
   m_clientNonces = {};
+  m_clientPeerFp.clear();
+  m_clientCode.clear();
   Q_EMIT pairingFailed(Error::Rejected); // treat cancel as rejection locally
 }
 
@@ -389,14 +508,20 @@ void PairingService::handleClientFrame(QTcpSocket *sock, const QJsonObject &msg)
     const QByteArray nonceB = QByteArray::fromHex(msg.value("nonce_b").toString().toUtf8());
     const QString fpB = msg.value("fp_b").toString();
     m_clientNonces = {m_clientNonceA, nonceB};
+    m_clientPeerFp = fpB.toLower();
 
     // both sides derive the same code; UI shows it to the B-side user,
     // A-side user types what they see on B's screen
-    const QString code = derivePairCode(m_clientNonceA, nonceB, m_self.fingerprint(), fpB);
+    const QString code = derivePairCode(m_clientNonceA, nonceB, m_self.fingerprint(), m_clientPeerFp);
+    if (code.size() != 6) {
+      Q_EMIT pairingFailed(Error::ProtoMismatch);
+      sock->disconnectFromHost();
+      return;
+    }
     m_clientCode = code;
 
     m_clientSocket = sock;
-    Q_EMIT pairChallenge(msg.value("name").toString(), fpB, code);
+    Q_EMIT pairChallenge(msg.value("name").toString(), m_clientPeerFp, code);
     return;
   }
 
@@ -405,6 +530,7 @@ void PairingService::handleClientFrame(QTcpSocket *sock, const QJsonObject &msg)
     const QByteArray macB = QByteArray::fromHex(msg.value("hmac_b").toString().toUtf8());
     if (!verifyPairHmac(macB, m_clientCode.toUtf8(), m_clientNonces.first, m_clientNonces.second)) {
       Q_EMIT pairingFailed(Error::WrongCode);
+      sock->disconnectFromHost();
       return;
     }
     TrustEntry entry;
@@ -415,6 +541,19 @@ void PairingService::handleClientFrame(QTcpSocket *sock, const QJsonObject &msg)
     entry.pairedAt = QDateTime::currentDateTimeUtc();
     entry.lastAddr = m_clientTarget.host;
     entry.lastSeen = entry.pairedAt;
+    if (entry.deviceId.isEmpty() || entry.pubkey.size() != 32) {
+      Q_EMIT pairingFailed(Error::ProtoMismatch);
+      sock->disconnectFromHost();
+      return;
+    }
+    const auto *pubBytes = reinterpret_cast<const uint8_t *>(entry.pubkey.constData());
+    const QString actualFp = DeviceIdentity::fingerprintFromPubkey(pubBytes, size_t(entry.pubkey.size())).toLower();
+    const QString actualId = DeviceIdentity::deviceIdFromPubkey(pubBytes, size_t(entry.pubkey.size()));
+    if (actualFp != m_clientPeerFp || entry.deviceId != actualId) {
+      Q_EMIT pairingFailed(Error::ProtoMismatch);
+      sock->disconnectFromHost();
+      return;
+    }
     m_trust.upsert(entry);
 
     Q_EMIT pairingSucceeded(entry.deviceId, entry.name);

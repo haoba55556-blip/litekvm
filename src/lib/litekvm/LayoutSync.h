@@ -6,10 +6,12 @@
 #pragma once
 
 #include "DeviceIdentity.h"
+#include "TrustStore.h"
 
 #include <QJsonObject>
 #include <QMap>
 #include <QObject>
+#include <QSet>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
@@ -46,6 +48,10 @@ class LayoutSync : public QObject
 public:
   explicit LayoutSync(const DeviceIdentity &self, QObject *parent = nullptr);
 
+  /// Optional paired-device filter. When set, incoming LAYOUT_UPDATE frames
+  /// claiming an unknown updated_by are ignored.
+  void setTrustStore(const TrustStore *trust);
+
   bool start(quint16 port = 25902);
   void stop();
   void connectToPeer(const QString &host, quint16 port = 25902);
@@ -71,14 +77,17 @@ Q_SIGNALS:
   void layoutChanged(const litekvm::ScreenLayout &layout);
 
 private Q_SLOTS:
+  void onNewConnection();
   void onReadyRead();
 
 private:
-  void applyIncoming(const ScreenLayout &incoming);
-  void broadcast(const QJsonObject &msg);
+  void attachPeerSocket(QTcpSocket *sock);
+  bool applyIncoming(const ScreenLayout &incoming);
+  void broadcast(const QJsonObject &msg, QTcpSocket *exclude = nullptr);
   void startHeartbeat();
 
   const DeviceIdentity &m_self;
+  const TrustStore *m_trust = nullptr;
   QTcpServer m_server;
   QSet<QTcpSocket *> m_peers;
   QMap<QTcpSocket *, QByteArray> m_buffers;

@@ -465,7 +465,7 @@ void CoreProcess::start(std::optional<ProcessMode> processModeOption)
   if (m_elevatedLaunch) {
     QString errorText;
     if (litekvm::ElevatedCore::launch(m_appPath, args, &errorText)) {
-      qInfo().noquote() << "started core via highest-privileges scheduled task";
+      qInfo().noquote() << "started core with elevated privileges";
       setProcessState(ProcessState::Started);
     } else {
       qWarning().noquote() << "elevated core launch failed:" << errorText;

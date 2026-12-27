@@ -242,8 +242,9 @@ private Q_SLOTS:
     });
 
     // the product port first; an ephemeral one if 25903 is taken on this box
-    if (!server.listen(ClipFileService::defaultPort()))
-      QVERIFY(server.listen(0));
+    // Use an ephemeral port in loopback tests so a running LiteKVM instance on
+    // 25903 does not emit a spurious LISTEN error before fallback.
+    QVERIFY(server.listen(0));
     QVERIFY(server.isListening());
     QVERIFY(server.serverPort() != 0);
     QCOMPARE(int(server.role()), int(ClipFileService::Role::Server));
@@ -333,8 +334,9 @@ private Q_SLOTS:
       clientDone.release();
     });
 
-    if (!server.listen(ClipFileService::defaultPort()))
-      QVERIFY(server.listen(0));
+    // Use an ephemeral port in loopback tests so a running LiteKVM instance on
+    // 25903 does not emit a spurious LISTEN error before fallback.
+    QVERIFY(server.listen(0));
 
     client.sendFilesTo(QStringLiteral("127.0.0.1"), server.serverPort(), {path});
 
@@ -412,8 +414,9 @@ private Q_SLOTS:
     });
     connect(&other, &ClipFileService::peerConnected, [&](const QString &) { otherUp.release(); });
 
-    if (!server.listen(ClipFileService::defaultPort()))
-      QVERIFY(server.listen(0));
+    // Use an ephemeral port in loopback tests so a running LiteKVM instance on
+    // 25903 does not emit a spurious LISTEN error before fallback.
+    QVERIFY(server.listen(0));
 
     client.sendFilesTo(QStringLiteral("127.0.0.1"), server.serverPort(), {path});
     QVERIFY2(spin(offerSeen, log), qPrintable(log.join(QStringLiteral(" | "))));
@@ -494,8 +497,9 @@ private Q_SLOTS:
       log << QStringLiteral("server transferFailed: ") + detail;
     });
 
-    if (!server.listen(ClipFileService::defaultPort()))
-      QVERIFY(server.listen(0));
+    // Use an ephemeral port in loopback tests so a running LiteKVM instance on
+    // 25903 does not emit a spurious LISTEN error before fallback.
+    QVERIFY(server.listen(0));
 
     client.sendFilesTo(QStringLiteral("127.0.0.1"), server.serverPort(), {path});
 
@@ -537,8 +541,9 @@ private Q_SLOTS:
       log << QStringLiteral("unexpected peerConnected");
     });
 
-    if (!server.listen(ClipFileService::defaultPort()))
-      QVERIFY(server.listen(0));
+    // Use an ephemeral port in loopback tests so a running LiteKVM instance on
+    // 25903 does not emit a spurious LISTEN error before fallback.
+    QVERIFY(server.listen(0));
 
     QTcpSocket silent;
     silent.connectToHost(QHostAddress::LocalHost, server.serverPort());
@@ -631,8 +636,9 @@ private Q_SLOTS:
     // The laptop listens for host→laptop and also sends laptop→host.
     QVERIFY(client.listen(0));
     QVERIFY(client.isListening());
-    if (!server.listen(ClipFileService::defaultPort()))
-      QVERIFY(server.listen(0));
+    // Use an ephemeral port in loopback tests so a running LiteKVM instance on
+    // 25903 does not emit a spurious LISTEN error before fallback.
+    QVERIFY(server.listen(0));
 
     client.sendFilesTo(QStringLiteral("127.0.0.1"), server.serverPort(), {path}, QStringLiteral("drag"));
     QVERIFY2(spin(serverDone, log), qPrintable(log.join(QStringLiteral(" | "))));

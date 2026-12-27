@@ -55,4 +55,13 @@ void EventQueueTests::dispatchEvent_handlerRemovesItself_keepsHandlerAliveUntilR
   QVERIFY(handlerLifetimeObserver.expired());
 }
 
+void EventQueueTests::archTime_hasSubSecondPrecision()
+{
+  const double t0 = Arch::time();
+  QTest::qSleep(25);
+  const double t1 = Arch::time();
+  const double elapsed = t1 - t0;
+  QVERIFY2(elapsed > 0.01 && elapsed < 0.5, qPrintable(QStringLiteral("expected sub-second delta, got %1").arg(elapsed)));
+}
+
 QTEST_MAIN(EventQueueTests)

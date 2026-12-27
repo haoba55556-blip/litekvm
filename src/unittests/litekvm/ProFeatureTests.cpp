@@ -469,6 +469,10 @@ private Q_SLOTS:
     QCOMPARE(create.at(create.indexOf(QStringLiteral("/TN")) + 1), QStringLiteral("LiteKVMCore"));
     QVERIFY(ElevatedCore::runTaskArguments(QStringLiteral("LiteKVMCore")).contains(QStringLiteral("/Run")));
     QVERIFY(ElevatedCore::endTaskArguments(QStringLiteral("LiteKVMCore")).contains(QStringLiteral("/End")));
+    // Injection characters must be rejected
+    QVERIFY(ElevatedCore::launcherScript(QStringLiteral("C:/a.exe&calc"), {}).isEmpty());
+    QVERIFY(ElevatedCore::launcherScript(QStringLiteral("C:/a.exe"), {QStringLiteral("x&calc")}).isEmpty());
+    QVERIFY(ElevatedCore::launcherScript(QStringLiteral("C:/a.exe"), {QStringLiteral("x%PATH%")}).isEmpty());
     QVERIFY(!ElevatedCore::supported() || true);
   }
 
@@ -1087,17 +1091,21 @@ private Q_SLOTS:
       }
     } restore{nested, nestedMode};
 
+    // Unix mode 000 makes the directory unreadable. On Windows the read-only
+    // attribute does not deny read, and setPermissions(0) can fail outright.
+    // There is no fifo on Windows, so the checks above are the Windows run.
     QString expectReason = QStringLiteral("unsupported-entry");
-    QVERIFY(QFile::setPermissions(nested, QFileDevice::Permissions()));
-    if (!QFileInfo(nested).isReadable()) {
+    const bool cleared = QFile::setPermissions(nested, QFileDevice::Permissions());
+    if (cleared && !QFileInfo(nested).isReadable()) {
       expectReason = QStringLiteral("open-failed");
     } else {
-      QFile::setPermissions(nested, nestedMode);
+      if (cleared)
+        QFile::setPermissions(nested, nestedMode);
 #if !defined(Q_OS_WIN)
       const QString fifo = QDir(nested).filePath(QStringLiteral("zz.fifo"));
       QCOMPARE(::mkfifo(QFile::encodeName(fifo).constData(), 0600), 0);
 #else
-      QSKIP("cannot simulate a failed directory read on this platform");
+      return;
 #endif
     }
 

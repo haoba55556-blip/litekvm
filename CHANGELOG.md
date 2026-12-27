@@ -21,4 +21,4 @@
 - 本仓库 fork 自 [Deskflow](https://github.com/deskflow/deskflow)（GPL-2.0），继承其全部代码基线、历史与许可证。
 - 当前所有特性（mDNS 自动发现 / PIN 安全配对 / 多机磁吸布局同步 / 文件剪贴板）均处于开发中；自部署中继为规划项。详见 README 特性表。
 
-[0.1.0-alpha.1]: https://github.com/haoba55556-blip/deskflow/releases/tag/v0.1.0-alpha.1
+[0.1.0-alpha.1]: https://github.com/haoba55556-blip/litekvm/releases/tag/v0.1.0-alpha.1

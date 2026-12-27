@@ -20,24 +20,27 @@ QByteArray hkdfSha256(const QByteArray &ikm, const QByteArray &salt, const QByte
   // extract
   uint8_t prk[EVP_MAX_MD_SIZE];
   unsigned int prkLen = 0;
-  HMAC(
-      EVP_sha256(), salt.constData(), salt.size(), reinterpret_cast<const uint8_t *>(ikm.constData()), ikm.size(), prk,
-      &prkLen
-  );
+  if (!HMAC(
+          EVP_sha256(), salt.constData(), salt.size(), reinterpret_cast<const uint8_t *>(ikm.constData()), ikm.size(),
+          prk, &prkLen
+      )) {
+    return {};
+  }
 
   // expand
   QByteArray okm;
   okm.reserve(len);
   uint8_t t[EVP_MAX_MD_SIZE];
   unsigned int tLen = 0;
-  QByteArray counter;
   int offset = 0;
   uint8_t iteration = 1;
   while (offset < len) {
     QByteArray input(reinterpret_cast<const char *>(t), tLen);
     input.append(info);
     input.append(char(iteration));
-    HMAC(EVP_sha256(), prk, prkLen, reinterpret_cast<const uint8_t *>(input.constData()), input.size(), t, &tLen);
+    if (!HMAC(EVP_sha256(), prk, prkLen, reinterpret_cast<const uint8_t *>(input.constData()), input.size(), t, &tLen)) {
+      return {};
+    }
     const int take = qMin(int(tLen), len - offset);
     okm.append(reinterpret_cast<const char *>(t), take);
     offset += take;
@@ -50,8 +53,11 @@ QByteArray hkdfSha256(const QByteArray &ikm, const QByteArray &salt, const QByte
 
 QByteArray randomNonce(int bytes)
 {
+  if (bytes <= 0)
+    return {};
   QByteArray out(bytes, Qt::Uninitialized);
-  RAND_bytes(reinterpret_cast<uint8_t *>(out.data()), bytes);
+  if (RAND_bytes(reinterpret_cast<uint8_t *>(out.data()), bytes) != 1)
+    return {};
   return out;
 }
 

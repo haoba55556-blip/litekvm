@@ -102,6 +102,7 @@ void NearbyPanel::setController(LiteKvmController *controller)
     }
   });
 
+  connect(controller, &LiteKvmController::pairingCodeReady, this, &NearbyPanel::onPairingCodeReady);
   connect(controller, &LiteKvmController::pairChallenge, this, &NearbyPanel::onPairChallenge);
   connect(controller, &LiteKvmController::pairingSucceeded, this, &NearbyPanel::onPairingSucceeded);
   connect(controller, &LiteKvmController::pairingFailed, this, &NearbyPanel::onPairingFailed);
@@ -159,6 +160,18 @@ void NearbyPanel::onPairClicked()
     return;
 
   m_controller->startPairing(deviceId);
+}
+
+void NearbyPanel::onPairingCodeReady(const QString &fingerprint, const QString &code)
+{
+  m_status->setText(tr("配对码：%1（对方指纹：%2）").arg(code, fingerprint));
+  auto *box = new QMessageBox(
+      QMessageBox::Information, tr("配对请求"),
+      tr("有附近设备请求配对。\n对方指纹：%1\n\n请在对方电脑上输入此 6 位配对码：\n\n    %2").arg(fingerprint, code),
+      QMessageBox::Ok, this
+  );
+  box->setAttribute(Qt::WA_DeleteOnClose);
+  box->show();
 }
 
 void NearbyPanel::onPairChallenge(const QString &peerName, const QString &fingerprint, const QString &code)

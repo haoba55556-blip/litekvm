@@ -174,6 +174,44 @@ static bool s_systemCursorsBlanked = false;
 // grabbing the physical mouse.
 static bool s_suppressHiderDismiss = false;
 
+static bool cursorBlankMarkerPath(wchar_t *outPath, DWORD outChars)
+{
+  const DWORD len = GetTempPathW(outChars, outPath);
+  if (len == 0 || len >= outChars)
+    return false;
+  const wchar_t kName[] = L"litekvm-cursors-blanked.flag";
+  if (len + (sizeof(kName) / sizeof(kName[0])) > outChars)
+    return false;
+  wcscpy_s(outPath + len, outChars - len, kName);
+  return true;
+}
+
+static void setCursorBlankMarker(bool blanked)
+{
+  wchar_t path[MAX_PATH]{};
+  if (!cursorBlankMarkerPath(path, MAX_PATH))
+    return;
+  if (blanked) {
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE)
+      CloseHandle(h);
+  } else {
+    DeleteFileW(path);
+  }
+}
+
+static void recoverCursorsFromPreviousCrash()
+{
+  wchar_t path[MAX_PATH]{};
+  if (!cursorBlankMarkerPath(path, MAX_PATH))
+    return;
+  if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+    LOG_WARN("previous session exited with system cursors blanked; restoring system cursors");
+    SystemParametersInfo(SPI_SETCURSORS, 0, nullptr, 0);
+    DeleteFileW(path);
+  }
+}
+
 static void blankSystemCursors()
 {
   if (s_systemCursorsBlanked || s_blankCursor == nullptr)
@@ -191,10 +229,12 @@ static void blankSystemCursors()
   }
 
   s_systemCursorsBlanked = replaced > 0;
-  if (replaced == 0)
+  if (replaced == 0) {
     LOG_ERR("unable to blank system cursors");
-  else
+  } else {
+    setCursorBlankMarker(true);
     LOG_DEBUG("blanked %d system cursors", replaced);
+  }
 }
 
 static void restoreSystemCursors()
@@ -206,6 +246,7 @@ static void restoreSystemCursors()
     LOG_ERR("unable to restore system cursors: %lu", GetLastError());
   else
     LOG_DEBUG("restored system cursors");
+  setCursorBlankMarker(false);
   s_systemCursorsBlanked = false;
 }
 
@@ -317,6 +358,7 @@ MSWindowsDesks::MSWindowsDesks(
       m_events(events)
 {
 
+  recoverCursorsFromPreviousCrash();
   m_cursor = createBlankCursor();
   s_blankCursor = m_cursor;
   m_deskClass = createDeskWindowClass(m_isPrimary);
