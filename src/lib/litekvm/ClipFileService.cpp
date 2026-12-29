@@ -9,6 +9,7 @@
 
 #include "ClipRoute.h"
 #include "ClipboardFileBridge.h"
+#include "PairingCrypto.h"
 #include "PairingService.h" // PairingService::platformString()
 
 #include <QCoreApplication>
@@ -35,11 +36,14 @@ namespace {
 // different framings and must never be confused.
 constexpr char kHelloType[] = "CALP_HELLO";
 constexpr char kHelloOkType[] = "CALP_HELLO_OK";
+constexpr char kHelloAuthType[] = "CALP_HELLO_AUTH";
 constexpr char kHelloRejectType[] = "CALP_HELLO_REJECT";
 
 constexpr char kCodeNotPaired[] = "NOT_PAIRED";
 constexpr char kCodeBusy[] = "BUSY";
 constexpr char kCodeProto[] = "PROTO";
+constexpr char kCodeAuthFailed[] = "AUTH_FAILED";
+constexpr int kAuthNonceBytes = 32;
 
 constexpr int kFrameHeaderBytes = 2; // big-endian length prefix, as PairingService
 constexpr int kMaxFrameSize = 64 * 1024;
@@ -59,7 +63,22 @@ bool isType(const QJsonObject &msg, const char *asciiType)
   return msg.value(QStringLiteral("type")).toString() == QLatin1String(asciiType);
 }
 
-QJsonObject helloMessage(const DeviceIdentity &self)
+QByteArray clipAuthTranscript(
+    const char *roleTag, const QString &signerDeviceId, const QByteArray &peerNonce, const QByteArray &ownNonce
+)
+{
+  QByteArray out("litekvm-clip-auth-v1|");
+  out.append(roleTag);
+  out.append('|');
+  out.append(signerDeviceId.toUtf8());
+  out.append('|');
+  out.append(peerNonce.toHex());
+  out.append('|');
+  out.append(ownNonce.toHex());
+  return out;
+}
+
+QJsonObject helloMessage(const DeviceIdentity &self, const QByteArray &nonceC)
 {
   return QJsonObject{
       {QStringLiteral("type"), str(kHelloType)},
@@ -67,6 +86,7 @@ QJsonObject helloMessage(const DeviceIdentity &self)
       {QStringLiteral("device_id"), self.deviceId()},
       {QStringLiteral("name"), self.name()},
       {QStringLiteral("platform"), PairingService::platformString()},
+      {QStringLiteral("nonce_c"), QString::fromLatin1(nonceC.toHex())},
   };
 }
 
@@ -630,8 +650,19 @@ void ClipFileService::attachSocket(QTcpSocket *socket, Role role)
   m_role = role;
   m_buffer.clear();
   m_helloDone = false;
+  m_awaitingClientAuth = false;
+  m_clientNonce.clear();
+  m_serverNonce.clear();
   m_peerDeviceId.clear();
   m_peerName.clear();
+
+  // Tune TCP/25903 for bulk media transfer over jittery Wi-Fi: larger OS
+  // send/receive windows keep the pipe full, and LowDelay keeps control ACKs
+  // (CLIP_ACCEPT / CLIP_DONE) snappy.
+  constexpr int kSocketBufferBytes = 2 * 1024 * 1024;
+  socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+  socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, kSocketBufferBytes);
+  socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, kSocketBufferBytes);
 
   socket->setParent(this);
   connect(socket, &QTcpSocket::readyRead, this, &ClipFileService::onSocketReadyRead);
@@ -644,7 +675,13 @@ void ClipFileService::attachSocket(QTcpSocket *socket, Role role)
 
 void ClipFileService::sendHello(QTcpSocket *socket)
 {
-  sendJson(socket, helloMessage(m_self));
+  m_clientNonce = randomNonce(kAuthNonceBytes);
+  if (m_clientNonce.size() != kAuthNonceBytes) {
+    reportError(Error::Socket, QStringLiteral("failed to generate auth nonce"));
+    closeSession();
+    return;
+  }
+  sendJson(socket, helloMessage(m_self, m_clientNonce));
 }
 
 void ClipFileService::sendJson(QTcpSocket *socket, const QJsonObject &message)
@@ -682,33 +719,73 @@ void ClipFileService::handleHandshakeMessage(QTcpSocket *socket, const QJsonObje
     return;
   }
 
-  // The listener answers CALP_HELLO with CALP_HELLO_OK and is done the moment
-  // the answer is on the wire; the initiator greets and is done when that
-  // answer arrives. Either way the socket changes owner inside the callback
-  // that handled the peer's *last* handshake frame, so a conforming peer cannot
-  // have a clip frame in flight yet (see the header comment).
+  // Mutual Ed25519 challenge-response handshake:
+  //   1. client -> server: CALP_HELLO      (device_id, nonce_c)
+  //   2. server -> client: CALP_HELLO_OK   (device_id, nonce_s, sig_s)
+  //   3. client -> server: CALP_HELLO_AUTH (sig_c)
+  // Both sides verify the signature against TrustEntry::pubkey before handing
+  // the socket to ClipFileTransfer. (Payload confidentiality still awaits TLS.)
   if (m_role == Role::Server) {
+    if (m_awaitingClientAuth) {
+      if (!isType(msg, kHelloAuthType)) {
+        reportError(Error::Protocol, QStringLiteral("expected CALP_HELLO_AUTH from the connecting peer"));
+        closeSession();
+        return;
+      }
+      const auto trusted = m_trust.find(m_peerDeviceId);
+      if (!trusted) {
+        rejectHandshake(socket, Error::NotPaired, kCodeNotPaired, m_peerDeviceId);
+        return;
+      }
+      const QByteArray sigC = QByteArray::fromBase64(msg.value(QStringLiteral("sig_c")).toString().toUtf8());
+      const QByteArray transcript = clipAuthTranscript("cli", m_peerDeviceId, m_serverNonce, m_clientNonce);
+      if (!DeviceIdentity::verifySignature(trusted->pubkey, transcript, sigC)) {
+        rejectHandshake(socket, Error::NotPaired, kCodeAuthFailed, m_peerDeviceId);
+        return;
+      }
+      m_awaitingClientAuth = false;
+      notePeerSeen(m_peerDeviceId, socket->peerAddress());
+      completeHandshake();
+      return;
+    }
+
     if (!isType(msg, kHelloType)) {
       reportError(Error::Protocol, QStringLiteral("expected CALP_HELLO from the connecting peer"));
       closeSession();
       return;
     }
 
-    // ---- TEMPORARY identity check (see the security note in the header) ----
-    // device_id is public information derived from the peer's key, so a
-    // matching trust-store entry only proves the peer *claims* to be a paired
-    // device. The real fix is an Ed25519 signature over a fresh nonce, verified
-    // against TrustEntry::pubkey, plus an encrypted channel — neither of which
-    // exists in this MVP.
     const QString deviceId = msg.value(QStringLiteral("device_id")).toString();
-    if (deviceId.isEmpty() || !m_trust.contains(deviceId)) {
+    const auto trusted = deviceId.isEmpty() ? std::nullopt : m_trust.find(deviceId);
+    if (!trusted) {
       rejectHandshake(socket, Error::NotPaired, kCodeNotPaired, deviceId);
+      return;
+    }
+
+    const QByteArray nonceC = QByteArray::fromHex(msg.value(QStringLiteral("nonce_c")).toString().toUtf8());
+    if (nonceC.size() != kAuthNonceBytes) {
+      rejectHandshake(socket, Error::Protocol, kCodeAuthFailed, deviceId);
+      return;
+    }
+
+    const QByteArray nonceS = randomNonce(kAuthNonceBytes);
+    if (nonceS.size() != kAuthNonceBytes) {
+      reportError(Error::Socket, QStringLiteral("failed to generate server auth nonce"));
+      closeSession();
+      return;
+    }
+    const QByteArray sigS = m_self.sign(clipAuthTranscript("srv", m_self.deviceId(), nonceC, nonceS));
+    if (sigS.size() != 64) {
+      reportError(Error::Socket, QStringLiteral("failed to sign server auth challenge"));
+      closeSession();
       return;
     }
 
     m_peerDeviceId = deviceId;
     m_peerName = msg.value(QStringLiteral("name")).toString();
-    notePeerSeen(deviceId, socket->peerAddress());
+    m_clientNonce = nonceC;
+    m_serverNonce = nonceS;
+    m_awaitingClientAuth = true;
 
     sendJson(
         socket,
@@ -717,14 +794,15 @@ void ClipFileService::handleHandshakeMessage(QTcpSocket *socket, const QJsonObje
             {QStringLiteral("proto"), protocolVersion()},
             {QStringLiteral("device_id"), m_self.deviceId()},
             {QStringLiteral("name"), m_self.name()},
-            {QStringLiteral("platform"), PairingService::platformString()}
+            {QStringLiteral("platform"), PairingService::platformString()},
+            {QStringLiteral("nonce_s"), QString::fromLatin1(nonceS.toHex())},
+            {QStringLiteral("sig_s"), QString::fromLatin1(sigS.toBase64())},
         }
     );
-    completeHandshake();
     return;
   }
 
-  // client role: the peer must have accepted *our* CALP_HELLO
+  // client role: the peer must have accepted *our* CALP_HELLO and proved its key
   if (!isType(msg, kHelloOkType)) {
     reportError(Error::Protocol, QStringLiteral("expected CALP_HELLO_OK from the listening peer"));
     closeSession();
@@ -732,14 +810,42 @@ void ClipFileService::handleHandshakeMessage(QTcpSocket *socket, const QJsonObje
   }
 
   const QString deviceId = msg.value(QStringLiteral("device_id")).toString();
-  if (deviceId.isEmpty() || !m_trust.contains(deviceId)) {
+  const auto trusted = deviceId.isEmpty() ? std::nullopt : m_trust.find(deviceId);
+  if (!trusted) {
     rejectHandshake(socket, Error::NotPaired, kCodeNotPaired, deviceId);
+    return;
+  }
+
+  const QByteArray nonceS = QByteArray::fromHex(msg.value(QStringLiteral("nonce_s")).toString().toUtf8());
+  const QByteArray sigS = QByteArray::fromBase64(msg.value(QStringLiteral("sig_s")).toString().toUtf8());
+  if (nonceS.size() != kAuthNonceBytes ||
+      !DeviceIdentity::verifySignature(
+          trusted->pubkey, clipAuthTranscript("srv", deviceId, m_clientNonce, nonceS), sigS
+      )) {
+    rejectHandshake(socket, Error::NotPaired, kCodeAuthFailed, deviceId);
+    return;
+  }
+
+  const QByteArray sigC = m_self.sign(clipAuthTranscript("cli", m_self.deviceId(), nonceS, m_clientNonce));
+  if (sigC.size() != 64) {
+    reportError(Error::Socket, QStringLiteral("failed to sign client auth proof"));
+    closeSession();
     return;
   }
 
   m_peerDeviceId = deviceId;
   m_peerName = msg.value(QStringLiteral("name")).toString();
+  m_serverNonce = nonceS;
   notePeerSeen(deviceId, socket->peerAddress());
+
+  sendJson(
+      socket,
+      QJsonObject{
+          {QStringLiteral("type"), str(kHelloAuthType)},
+          {QStringLiteral("proto"), protocolVersion()},
+          {QStringLiteral("sig_c"), QString::fromLatin1(sigC.toBase64())},
+      }
+  );
   completeHandshake();
 }
 
@@ -748,14 +854,12 @@ void ClipFileService::completeHandshake()
   if (m_helloDone || !m_socket)
     return;
 
-  // From here the socket belongs to ClipFileTransfer, which reads it directly.
-  // A byte that is already buffered here cannot be handed over, so treat it as
-  // the protocol violation it is instead of silently dropping it.
-  if (!m_buffer.isEmpty()) {
-    reportError(Error::Protocol, QStringLiteral("peer sent clip data before the handshake finished"));
-    closeSession();
-    return;
-  }
+  // With the 3-step mutual auth handshake, the client may legitimately send
+  // CLIP_OFFER immediately after CALP_HELLO_AUTH so both arrive in one read.
+  // Forward any already-buffered bytes straight into ClipFileTransfer after
+  // it attaches to the socket.
+  const QByteArray pipelined = std::move(m_buffer);
+  m_buffer.clear();
 
   QTcpSocket *socket = m_socket;
   m_handshakeTimer->stop();
@@ -764,6 +868,8 @@ void ClipFileService::completeHandshake()
 
   Q_EMIT peerConnected(m_peerDeviceId);
   startTransfer();
+  if (m_transfer && !pipelined.isEmpty())
+    m_transfer->feedBytes(pipelined);
 }
 
 void ClipFileService::notePeerSeen(const QString &deviceId, const QHostAddress &address)
@@ -799,7 +905,7 @@ void ClipFileService::rejectHandshake(QTcpSocket *socket, Error error, const cha
   if (error == Error::NotPaired) {
     reportError(
         error,
-        QStringLiteral("peer %1 is not a paired device (%2; temporary device_id-only check, channel not authenticated)")
+        QStringLiteral("peer %1 failed paired-device Ed25519 authentication (%2)")
             .arg(claimedDeviceId.isEmpty() ? QStringLiteral("<no device_id>") : claimedDeviceId.left(8), str(code))
     );
   } else {

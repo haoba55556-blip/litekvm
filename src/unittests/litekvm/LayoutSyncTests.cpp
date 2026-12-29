@@ -171,6 +171,58 @@ private Q_SLOTS:
     nodeB.stop();
     nodeA.stop();
   }
+
+  void trustStoreRejectsForgedSignature()
+  {
+    QTemporaryDir dirA, dirB, dirAttacker;
+    auto idA = DeviceIdentity::loadOrCreate(dirA.path() + "/id.json");
+    auto idB = DeviceIdentity::loadOrCreate(dirB.path() + "/id.json");
+    auto idAttacker = DeviceIdentity::loadOrCreate(dirAttacker.path() + "/id.json");
+    QVERIFY(idA.has_value() && idB.has_value() && idAttacker.has_value());
+
+    TrustStore trustA(dirA.path() + "/trust.json");
+    TrustEntry bEntry;
+    bEntry.deviceId = idB->deviceId();
+    bEntry.pubkey = QByteArray(
+        reinterpret_cast<const char *>(idB->publicKey().data()), qsizetype(idB->publicKey().size())
+    );
+    bEntry.name = idB->name();
+    trustA.upsert(bEntry);
+
+    LayoutSync nodeA(*idA);
+    nodeA.setTrustStore(&trustA);
+    QVERIFY(nodeA.start(25913));
+
+    QTcpSocket raw;
+    raw.connectToHost(QStringLiteral("127.0.0.1"), 25913);
+    QVERIFY(raw.waitForConnected(5000));
+
+    // Forge an update claiming trusted nodeB's device_id, signed by attacker
+    ScreenLayout forged;
+    forged.rev = 999;
+    forged.updatedBy = idB->deviceId();
+    forged.screens = {{idB->deviceId(), 0, 0, 100, 100}};
+    forged.signature = idAttacker->sign(LayoutSync::canonicalLayoutBytes(forged));
+    raw.write(LayoutSync::encodeFrame(LayoutSync::layoutToJson(forged)));
+    raw.flush();
+    QTest::qWait(120);
+    QCOMPARE(nodeA.lastRev(), qint64(0));
+
+    // Now send genuinely signed update from trusted nodeB -> accepted
+    ScreenLayout authentic = forged;
+    authentic.rev = 7;
+    authentic.signature = idB->sign(LayoutSync::canonicalLayoutBytes(authentic));
+    raw.write(LayoutSync::encodeFrame(LayoutSync::layoutToJson(authentic)));
+    raw.flush();
+    QElapsedTimer t;
+    t.start();
+    while (nodeA.lastRev() != 7 && t.elapsed() < 3000)
+      QTest::qWait(20);
+    QCOMPARE(nodeA.lastRev(), qint64(7));
+
+    raw.disconnectFromHost();
+    nodeA.stop();
+  }
 };
 
 QTEST_MAIN(LayoutSyncTests)

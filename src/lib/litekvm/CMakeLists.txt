@@ -47,3 +47,7 @@ target_include_directories(litekvm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(litekvm
   PUBLIC common OpenSSL::Crypto Qt6::Core Qt6::Network Qt6::Gui
 )
+
+if(WIN32)
+  target_link_libraries(litekvm PRIVATE crypt32)
+endif()

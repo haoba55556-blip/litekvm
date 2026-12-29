@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "arch/Arch.h"
 #include "base/Event.h"
 #include "base/Stopwatch.h"
 #include "common/NetworkProtocol.h"
@@ -15,6 +16,7 @@
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/JumpZoneMouse.h"
 #include "deskflow/KeyTypes.h"
+#include "deskflow/MouseMotionCoalescer.h"
 #include "deskflow/MouseTypes.h"
 #include "server/Config.h"
 
@@ -268,6 +270,10 @@ private:
   bool switchSettleActive();
   void armSwitchSettle();
   void cancelSwitchSettle();
+  void sendRemoteMouseMove(int32_t x, int32_t y);
+  void sendRemoteMouseRelativeMove(int32_t dx, int32_t dy);
+  void flushPendingRemoteMouse();
+  void cancelPendingRemoteMouse();
   void endSwitchSettle();
   void clearSwitchSettleTimer();
   void flushDeferredClipboards();
@@ -422,6 +428,13 @@ private:
   Stopwatch m_switchSettleWatch{true};
   EventQueueTimer *m_switchSettleTimer = nullptr;
   bool m_deferredClipboard[kClipboardEnd] = {};
+
+  // Leading-edge outgoing mouse coalescing for remote clients (reduces burst
+  // packet rate from high-DPI mice over jittery Wi-Fi without delaying the
+  // first move or button/wheel events).
+  MouseMotionCoalescer m_pendingRemoteMouse;
+  EventQueueTimer *m_mouseFlushTimer = nullptr;
+  double m_lastRemoteMouseSendTime = 0.0;
 
   // Name of screen broadcasting the keyboard events
   std::string m_keyboardBroadcastingScreens;

@@ -147,6 +147,7 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Scr
 
 Server::~Server()
 {
+  cancelPendingRemoteMouse();
   cancelSwitchSettle();
 
   // remove event handlers and timers
@@ -451,6 +452,7 @@ void Server::switchScreen(BaseClientProxy *dst, int32_t x, int32_t y, bool forSc
   }
 
   assert(m_active != nullptr);
+  cancelPendingRemoteMouse();
 
   // File drags keep the 120 px / 1 s landing. Every other switch, including
   // a button-up cross, lands clear of the jump zone and holds a short settle
@@ -1811,6 +1813,7 @@ void Server::onMouseDown(ButtonID id)
 {
   LOG_VERBOSE("onMouseDown id=%d", id);
   assert(m_active != nullptr);
+  flushPendingRemoteMouse();
 
   // relay
   m_active->mouseDown(id);
@@ -1820,6 +1823,7 @@ void Server::onMouseUp(ButtonID id)
 {
   LOG_VERBOSE("onMouseUp id=%d", id);
   assert(m_active != nullptr);
+  flushPendingRemoteMouse();
 
   // relay
   m_active->mouseUp(id);
@@ -2024,7 +2028,7 @@ void Server::onMouseMoveSecondary(int32_t dx, int32_t dy)
   // have no idea where it really is.
   if (m_relativeMoves && isLockedToScreenServer()) {
     LOG_VERBOSE("relative move on %s by %d,%d", getName(m_active).c_str(), dx, dy);
-    m_active->mouseRelativeMove(dx, dy);
+    sendRemoteMouseRelativeMove(dx, dy);
     return;
   }
 
@@ -2184,7 +2188,7 @@ void Server::onMouseMoveSecondary(int32_t dx, int32_t dy)
     // warp cursor if it moved.
     if (m_x != xOld || m_y != yOld) {
       LOG_VERBOSE("move on %s to %d,%d", getName(m_active).c_str(), m_x, m_y);
-      m_active->mouseMove(m_x, m_y);
+      sendRemoteMouseMove(m_x, m_y);
     }
   }
 }
@@ -2193,9 +2197,83 @@ void Server::onMouseWheel(int32_t xDelta, int32_t yDelta)
 {
   LOG_VERBOSE("onMouseWheel %+d,%+d", xDelta, yDelta);
   assert(m_active != nullptr);
+  flushPendingRemoteMouse();
 
   // relay
   m_active->mouseWheel(xDelta, yDelta);
+}
+
+void Server::sendRemoteMouseMove(int32_t x, int32_t y)
+{
+  static constexpr double kMinMouseSendIntervalSeconds = 0.008; // ~125 Hz cap
+  const double now = Arch::time();
+  if (!m_pendingRemoteMouse.hasPending() && (now - m_lastRemoteMouseSendTime) >= kMinMouseSendIntervalSeconds) {
+    m_lastRemoteMouseSendTime = now;
+    m_active->mouseMove(x, y);
+    return;
+  }
+  m_pendingRemoteMouse.addAbsolute(x, y);
+  if (m_mouseFlushTimer == nullptr) {
+    const double remaining = kMinMouseSendIntervalSeconds - (now - m_lastRemoteMouseSendTime);
+    const double delay = remaining > 0.001 ? remaining : 0.001;
+    m_mouseFlushTimer = m_events->newOneShotTimer(delay, nullptr);
+    m_events->addHandler(EventTypes::Timer, m_mouseFlushTimer, [this](const Event &) { flushPendingRemoteMouse(); });
+  }
+}
+
+void Server::sendRemoteMouseRelativeMove(int32_t dx, int32_t dy)
+{
+  static constexpr double kMinMouseSendIntervalSeconds = 0.008; // ~125 Hz cap
+  const double now = Arch::time();
+  if (!m_pendingRemoteMouse.hasPending() && (now - m_lastRemoteMouseSendTime) >= kMinMouseSendIntervalSeconds) {
+    m_lastRemoteMouseSendTime = now;
+    m_active->mouseRelativeMove(dx, dy);
+    return;
+  }
+  m_pendingRemoteMouse.addRelative(dx, dy);
+  if (m_mouseFlushTimer == nullptr) {
+    const double remaining = kMinMouseSendIntervalSeconds - (now - m_lastRemoteMouseSendTime);
+    const double delay = remaining > 0.001 ? remaining : 0.001;
+    m_mouseFlushTimer = m_events->newOneShotTimer(delay, nullptr);
+    m_events->addHandler(EventTypes::Timer, m_mouseFlushTimer, [this](const Event &) { flushPendingRemoteMouse(); });
+  }
+}
+
+void Server::flushPendingRemoteMouse()
+{
+  if (m_mouseFlushTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_mouseFlushTimer);
+    m_events->deleteTimer(m_mouseFlushTimer);
+    m_mouseFlushTimer = nullptr;
+  }
+  if (!m_pendingRemoteMouse.hasPending())
+    return;
+  if (m_active == nullptr || m_active == m_primaryClient) {
+    m_pendingRemoteMouse.clear();
+    return;
+  }
+  int32_t x = 0;
+  int32_t y = 0;
+  if (m_pendingRemoteMouse.takeAbsolute(x, y)) {
+    m_lastRemoteMouseSendTime = Arch::time();
+    m_active->mouseMove(x, y);
+  }
+  int32_t dx = 0;
+  int32_t dy = 0;
+  if (m_pendingRemoteMouse.takeRelative(dx, dy)) {
+    m_lastRemoteMouseSendTime = Arch::time();
+    m_active->mouseRelativeMove(dx, dy);
+  }
+}
+
+void Server::cancelPendingRemoteMouse()
+{
+  if (m_mouseFlushTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_mouseFlushTimer);
+    m_events->deleteTimer(m_mouseFlushTimer);
+    m_mouseFlushTimer = nullptr;
+  }
+  m_pendingRemoteMouse.clear();
 }
 
 bool Server::addClient(BaseClientProxy *client)

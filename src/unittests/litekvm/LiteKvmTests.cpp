@@ -136,6 +136,41 @@ private Q_SLOTS:
     nb2[0] = char(uint8_t(nb2[0]) ^ 0x01);
     QVERIFY(!verifyPairHmac(macA, code.toUtf8(), na, nb2));
   }
+
+  void ed25519SignVerifyAndDpapiProtection()
+  {
+    QTemporaryDir dir;
+    const QString file = dir.path() + "/identity.json";
+    auto id = DeviceIdentity::loadOrCreate(file);
+    QVERIFY(id.has_value());
+
+    const QByteArray pub(reinterpret_cast<const char *>(id->publicKey().data()), qsizetype(id->publicKey().size()));
+    const QByteArray msg = QByteArrayLiteral("litekvm-auth-test-message");
+    const QByteArray sig = id->sign(msg);
+    QCOMPARE(sig.size(), 64);
+    QVERIFY(DeviceIdentity::verifySignature(pub, msg, sig));
+
+    QByteArray tampered = msg;
+    tampered[0] = char(tampered[0] ^ 0x01);
+    QVERIFY(!DeviceIdentity::verifySignature(pub, tampered, sig));
+
+    QTemporaryDir dir2;
+    auto other = DeviceIdentity::loadOrCreate(dir2.path() + "/identity.json");
+    QVERIFY(other.has_value());
+    const QByteArray otherPub(
+        reinterpret_cast<const char *>(other->publicKey().data()), qsizetype(other->publicKey().size())
+    );
+    QVERIFY(!DeviceIdentity::verifySignature(otherPub, msg, sig));
+
+#if defined(Q_OS_WIN)
+    QFile f(file);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+    f.close();
+    QVERIFY(obj.contains(QStringLiteral("privkey_dpapi")));
+    QVERIFY(!obj.contains(QStringLiteral("privkey")));
+#endif
+  }
 };
 
 QTEST_MAIN(LiteKvmTests)

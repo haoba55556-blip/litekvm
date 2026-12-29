@@ -33,6 +33,11 @@ public:
   void setName(const QString &name);
   bool save() const;
 
+  /// Ed25519 signature over arbitrary message bytes (64 bytes raw), empty on failure.
+  QByteArray sign(const QByteArray &message) const;
+  /// Verify a 64-byte raw Ed25519 signature against a 32-byte raw public key.
+  static bool verifySignature(const QByteArray &publicKey, const QByteArray &message, const QByteArray &signature);
+
   static QString deviceIdFromPubkey(const uint8_t *pub, size_t len);
   static QString fingerprintFromPubkey(const uint8_t *pub, size_t len);
 

@@ -90,10 +90,12 @@ public:
     setAttribute(Qt::WA_AlwaysStackOnTop, true);
 #ifdef Q_OS_WIN
     // Per-pixel translucency (WA_TranslucentBackground) is skipped by
-    // WindowFromPoint, so OLE never delivers DragEnter. applyWindowsLayer()
-    // uses a uniform layered alpha instead: the whole rect hit-tests.
+    // WindowFromPoint, so OLE never delivers DragEnter. Use a uniform layered
+    // window alpha (1/255) configured before show() so the whole rect
+    // hit-tests without ever flashing an opaque black bar under DWM.
     setAttribute(Qt::WA_TranslucentBackground, false);
-    setStyleSheet(QStringLiteral("background: black;"));
+    setWindowOpacity(1.0 / 255.0);
+    setStyleSheet(QStringLiteral("background: #010101;"));
 #else
     setAttribute(Qt::WA_TranslucentBackground, true);
     setStyleSheet(QStringLiteral("background-color: rgba(0, 0, 0, 1);"));
@@ -314,6 +316,11 @@ void EdgeFileDrop::applyStripMode()
       continue;
     }
     strip->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+#ifdef Q_OS_WIN
+    // Create the HWND and strip WS_EX_NOREDIRECTIONBITMAP + set LWA_ALPHA=1
+    // BEFORE calling show(), so DWM never presents an opaque black frame.
+    applyWindowsLayer(strip, true);
+#endif
     strip->show();
 #ifdef Q_OS_WIN
     applyWindowsLayer(strip, true);

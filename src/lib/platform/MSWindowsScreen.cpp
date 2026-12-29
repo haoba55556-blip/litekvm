@@ -691,7 +691,7 @@ bool MSWindowsScreen::isAnyMouseButtonDown(uint32_t &buttonID) const
     const bool tracked = button.id < NumButtonIDs && m_buttons[button.id];
     if (physical || tracked) {
       buttonID = button.id;
-      LOG_DEBUG("locked by \"%s\"", button.name);
+      LOG_VERBOSE("locked by \"%s\"", button.name);
       return true;
     }
   }

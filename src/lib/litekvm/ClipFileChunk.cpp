@@ -381,7 +381,9 @@ bool FrameDecoder::next(ClipFrame *out)
   if (m_start >= m_buffer.size()) {
     m_buffer.clear();
     m_start = 0;
-  } else if (m_start >= 64 * 1024) {
+  } else if (m_start >= 1024 * 1024 && m_start * 2 >= m_buffer.size()) {
+    // Compact only once at least 1 MiB and half the buffer are consumed,
+    // avoiding a memmove after every single 256 KiB chunk.
     m_buffer.erase(m_buffer.begin(), m_buffer.begin() + static_cast<std::ptrdiff_t>(m_start));
     m_start = 0;
   }

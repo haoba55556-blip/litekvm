@@ -21,6 +21,7 @@
 #include <QTimer>
 #include <QUuid>
 
+#include <cstring>
 #include <utility>
 
 namespace litekvm {
@@ -682,16 +683,19 @@ void ClipFileTransfer::pump()
     }
 
     const std::size_t want = m_plan.length(m_nextSeq);
-    QByteArray buffer;
+    m_readBuf.resize(0);
     if (want > 0) {
-      buffer = m_inFile->read(qint64(want));
-      while (std::size_t(buffer.size()) < want && !m_inFile->atEnd()) {
-        const QByteArray more = m_inFile->read(qint64(want) - buffer.size());
-        if (more.isEmpty())
+      if (std::size_t(m_readBuf.capacity()) < want)
+        m_readBuf.reserve(qsizetype(want));
+      m_readBuf.resize(qsizetype(want));
+      qsizetype totalRead = 0;
+      while (std::size_t(totalRead) < want) {
+        const qint64 n = m_inFile->read(m_readBuf.data() + totalRead, qint64(want - std::size_t(totalRead)));
+        if (n <= 0)
           break;
-        buffer.append(more);
+        totalRead += qsizetype(n);
       }
-      if (std::size_t(buffer.size()) != want) {
+      if (std::size_t(totalRead) != want) {
         failed(Error::Io, QStringLiteral("short read on %1").arg(entry.relPath));
         return;
       }
@@ -699,30 +703,37 @@ void ClipFileTransfer::pump()
 
     ChunkHeader header;
     if (!makeChunkHeader(
-            m_nextSeq, m_entryOffset, reinterpret_cast<const std::uint8_t *>(buffer.constData()),
-            std::size_t(buffer.size()), &header
+            m_nextSeq, m_entryOffset, reinterpret_cast<const std::uint8_t *>(m_readBuf.constData()), want, &header
         )) {
       failed(Error::Protocol, QStringLiteral("chunk header rejected"));
       return;
     }
 
     const std::vector<std::uint8_t> headerBytes = encodeChunkHeader(header);
-    const std::vector<std::uint8_t> frame = encodeDataFrame(
-        headerBytes.data(), headerBytes.size(), reinterpret_cast<const std::uint8_t *>(buffer.constData()),
-        std::size_t(buffer.size())
-    );
-    if (frame.empty()) {
+    if (headerBytes.size() != kClipChunkHeaderBytes || want > kClipMaxChunkSize) {
       failed(Error::Protocol, QStringLiteral("chunk frame rejected"));
       return;
     }
 
-    m_fileHasher.update(buffer.constData(), std::size_t(buffer.size()));
-    m_channel->write(toQByteArray(frame));
-    noteFirstPayloadByte(std::uint64_t(buffer.size()));
+    const std::size_t payloadLen = headerBytes.size() + want;
+    const std::size_t frameLen = kClipKindBytes + kClipDataLengthBytes + payloadLen;
+    if (std::size_t(m_frameBuf.capacity()) < frameLen)
+      m_frameBuf.reserve(qsizetype(frameLen));
+    m_frameBuf.resize(qsizetype(frameLen));
+    auto *out = reinterpret_cast<std::uint8_t *>(m_frameBuf.data());
+    out[0] = static_cast<std::uint8_t>(ClipFrameKind::Data);
+    be32Write(out + kClipKindBytes, static_cast<std::uint32_t>(payloadLen));
+    std::memcpy(out + kClipKindBytes + kClipDataLengthBytes, headerBytes.data(), headerBytes.size());
+    if (want > 0)
+      std::memcpy(out + kClipKindBytes + kClipDataLengthBytes + headerBytes.size(), m_readBuf.constData(), want);
 
-    m_entryOffset += std::uint64_t(buffer.size());
-    m_entryBytesDone += std::uint64_t(buffer.size());
-    m_bytesDone += std::uint64_t(buffer.size());
+    m_fileHasher.update(m_readBuf.constData(), want);
+    m_channel->write(m_frameBuf);
+    noteFirstPayloadByte(std::uint64_t(want));
+
+    m_entryOffset += std::uint64_t(want);
+    m_entryBytesDone += std::uint64_t(want);
+    m_bytesDone += std::uint64_t(want);
     ++m_nextSeq;
     emitProgress();
 
@@ -896,6 +907,14 @@ void ClipFileTransfer::onChannelReadyRead()
     return;
 
   const QByteArray incoming = m_channel->readAll();
+  if (incoming.isEmpty())
+    return;
+
+  feedBytes(incoming);
+}
+
+void ClipFileTransfer::feedBytes(const QByteArray &incoming)
+{
   if (incoming.isEmpty())
     return;
 

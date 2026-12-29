@@ -35,6 +35,7 @@ struct ScreenLayout
   qint64 rev = 0;    // monotonic, LWW key
   QString updatedBy; // device_id of last writer
   std::vector<ScreenRect> screens;
+  QByteArray signature; // Ed25519 signature over canonical layout bytes (64 bytes raw)
 };
 
 /**
@@ -70,6 +71,7 @@ public:
 
   static QByteArray encodeFrame(const QJsonObject &obj);
   static std::optional<QJsonObject> decodeFrame(const QByteArray &payload);
+  static QByteArray canonicalLayoutBytes(const ScreenLayout &layout);
   static QJsonObject layoutToJson(const ScreenLayout &layout);
   static std::optional<ScreenLayout> layoutFromJson(const QJsonObject &obj);
 

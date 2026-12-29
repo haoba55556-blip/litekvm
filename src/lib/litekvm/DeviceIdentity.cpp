@@ -24,6 +24,13 @@
 
 #include <array>
 
+#if defined(Q_OS_WIN)
+// clang-format off
+#include <windows.h>
+#include <wincrypt.h>
+// clang-format on
+#endif
+
 namespace litekvm {
 
 namespace {
@@ -53,6 +60,38 @@ bool unB64(const QString &in, uint8_t *out, size_t expect)
   memcpy(out, raw.constData(), expect);
   return true;
 }
+
+#if defined(Q_OS_WIN)
+QByteArray protectWithDpapi(const QByteArray &plaintext)
+{
+  if (plaintext.isEmpty())
+    return {};
+  DATA_BLOB in{};
+  in.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(plaintext.constData()));
+  in.cbData = DWORD(plaintext.size());
+  DATA_BLOB out{};
+  if (!CryptProtectData(&in, L"LiteKVM Identity Key", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    return {};
+  QByteArray wrapped(reinterpret_cast<const char *>(out.pbData), qsizetype(out.cbData));
+  LocalFree(out.pbData);
+  return wrapped;
+}
+
+QByteArray unprotectWithDpapi(const QByteArray &ciphertext)
+{
+  if (ciphertext.isEmpty())
+    return {};
+  DATA_BLOB in{};
+  in.pbData = reinterpret_cast<BYTE *>(const_cast<char *>(ciphertext.constData()));
+  in.cbData = DWORD(ciphertext.size());
+  DATA_BLOB out{};
+  if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    return {};
+  QByteArray plain(reinterpret_cast<const char *>(out.pbData), qsizetype(out.cbData));
+  LocalFree(out.pbData);
+  return plain;
+}
+#endif
 
 struct KeyPair
 {
@@ -112,7 +151,25 @@ std::optional<DeviceIdentity> DeviceIdentity::loadOrCreate(const QString &storag
     file.close();
     const QJsonObject obj = (err.error == QJsonParseError::NoError && doc.isObject()) ? doc.object() : QJsonObject{};
     const bool havePub = unB64(obj.value("pubkey").toString(), id.m_pub.data(), id.m_pub.size());
-    const bool havePriv = unB64(obj.value("privkey").toString(), id.m_priv.data(), 32);
+    bool havePriv = false;
+    bool migratedFromPlaintext = false;
+#if defined(Q_OS_WIN)
+    const QString dpapiB64 = obj.value("privkey_dpapi").toString();
+    if (!dpapiB64.isEmpty()) {
+      const QByteArray raw = unprotectWithDpapi(QByteArray::fromBase64(dpapiB64.toUtf8()));
+      if (raw.size() == 32) {
+        memcpy(id.m_priv.data(), raw.constData(), 32);
+        havePriv = true;
+      }
+    }
+#endif
+    if (!havePriv) {
+      havePriv = unB64(obj.value("privkey").toString(), id.m_priv.data(), 32);
+#if defined(Q_OS_WIN)
+      if (havePriv)
+        migratedFromPlaintext = true;
+#endif
+    }
     if (havePub && havePriv) {
       // re-derive priv buffer into the 64-byte layout used at signing time
       memset(id.m_priv.data() + 32, 0, 32);
@@ -122,22 +179,16 @@ std::optional<DeviceIdentity> DeviceIdentity::loadOrCreate(const QString &storag
       if (id.m_deviceId == deviceIdFromPubkey(id.m_pub.data(), id.m_pub.size())) {
         // Older builds saved the placeholder instead of the computer name, so
         // every paired peer was stored as "this-device".
+        bool dirty = migratedFromPlaintext;
         if (isPlaceholderPeerName(id.m_name)) {
           const QString hostName = QSysInfo::machineHostName().trimmed();
           if (!hostName.isEmpty()) {
             id.m_name = hostName;
-            QJsonObject rewritten = obj;
-            rewritten.insert("name", id.m_name);
-            QSaveFile save(dir);
-            if (save.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-              const QByteArray bytes = QJsonDocument(rewritten).toJson(QJsonDocument::Compact);
-              if (save.write(bytes) == bytes.size())
-                save.commit();
-              else
-                save.cancelWriting();
-            }
+            dirty = true;
           }
         }
+        if (dirty)
+          id.save();
         return id;
       }
     }
@@ -159,28 +210,9 @@ std::optional<DeviceIdentity> DeviceIdentity::loadOrCreate(const QString &storag
       id.m_name = hostName;
   }
 
-  // persist
-  QJsonObject obj;
-  obj.insert("pubkey", QString::fromLatin1(b64(id.m_pub.data(), id.m_pub.size())));
-  obj.insert("privkey", QString::fromLatin1(b64(kp.priv.data(), 32)));
-  obj.insert("device_id", id.m_deviceId);
-  obj.insert("name", id.m_name);
-
-  // ensure directory exists
-  const QFileInfo fi(dir);
-  QDir().mkpath(fi.absolutePath());
-  QSaveFile save(dir);
-  if (!save.open(QIODevice::WriteOnly | QIODevice::Truncate))
+  // persist (DPAPI-protected on Windows when available)
+  if (!id.save())
     return std::nullopt;
-  const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-  if (save.write(bytes) != bytes.size() || !save.commit()) {
-    save.cancelWriting();
-    return std::nullopt;
-  }
-
-#ifdef Q_OS_WIN
-  // best-effort DPAPI would be nicer; restrict perms via Qt is not available.
-#endif
   return id;
 }
 
@@ -214,7 +246,17 @@ bool DeviceIdentity::save() const
   const QString path = m_storagePath.isEmpty() ? QString::fromUtf8(signKeypath()) : m_storagePath;
   QJsonObject obj;
   obj.insert("pubkey", QString::fromLatin1(b64(m_pub.data(), m_pub.size())));
-  obj.insert("privkey", QString::fromLatin1(b64(m_priv.data(), 32)));
+  bool storedPriv = false;
+#if defined(Q_OS_WIN)
+  const QByteArray rawSeed(reinterpret_cast<const char *>(m_priv.data()), 32);
+  const QByteArray protectedSeed = protectWithDpapi(rawSeed);
+  if (!protectedSeed.isEmpty()) {
+    obj.insert("privkey_dpapi", QString::fromLatin1(protectedSeed.toBase64()));
+    storedPriv = true;
+  }
+#endif
+  if (!storedPriv)
+    obj.insert("privkey", QString::fromLatin1(b64(m_priv.data(), 32)));
   obj.insert("device_id", m_deviceId);
   obj.insert("name", m_name);
 
@@ -228,6 +270,57 @@ bool DeviceIdentity::save() const
     return false;
   }
   return saveFile.commit();
+}
+
+QByteArray DeviceIdentity::sign(const QByteArray &message) const
+{
+  EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, m_priv.data(), 32);
+  if (!pkey)
+    return {};
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) {
+    EVP_PKEY_free(pkey);
+    return {};
+  }
+  QByteArray sig(64, Qt::Uninitialized);
+  size_t sigLen = size_t(sig.size());
+  const bool ok =
+      EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, pkey) == 1 &&
+      EVP_DigestSign(
+          ctx, reinterpret_cast<uint8_t *>(sig.data()), &sigLen,
+          reinterpret_cast<const uint8_t *>(message.constData()), size_t(message.size())
+      ) == 1 &&
+      sigLen == 64;
+  EVP_MD_CTX_free(ctx);
+  EVP_PKEY_free(pkey);
+  return ok ? sig : QByteArray{};
+}
+
+bool DeviceIdentity::verifySignature(
+    const QByteArray &publicKey, const QByteArray &message, const QByteArray &signature
+)
+{
+  if (publicKey.size() != 32 || signature.size() != 64)
+    return false;
+  EVP_PKEY *pkey = EVP_PKEY_new_raw_public_key(
+      EVP_PKEY_ED25519, nullptr, reinterpret_cast<const uint8_t *>(publicKey.constData()), size_t(publicKey.size())
+  );
+  if (!pkey)
+    return false;
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) {
+    EVP_PKEY_free(pkey);
+    return false;
+  }
+  const bool ok =
+      EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, pkey) == 1 &&
+      EVP_DigestVerify(
+          ctx, reinterpret_cast<const uint8_t *>(signature.constData()), size_t(signature.size()),
+          reinterpret_cast<const uint8_t *>(message.constData()), size_t(message.size())
+      ) == 1;
+  EVP_MD_CTX_free(ctx);
+  EVP_PKEY_free(pkey);
+  return ok;
 }
 
 } // namespace litekvm

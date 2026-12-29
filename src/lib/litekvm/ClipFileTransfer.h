@@ -162,6 +162,9 @@ public:
     return m_outgoingIntent;
   }
 
+  /// Feed bytes already read from the channel during handshake pipelining.
+  void feedBytes(const QByteArray &incoming);
+
   // --------------------------------------------------------------- status
   State state() const
   {
@@ -314,6 +317,8 @@ private:
 
   std::unique_ptr<QFile> m_inFile;
   std::unique_ptr<QFile> m_outFile;
+  QByteArray m_readBuf;
+  QByteArray m_frameBuf;
 
   TransferProgress m_progress;
   QElapsedTimer m_elapsed;

@@ -52,19 +52,37 @@ std::optional<QJsonObject> LayoutSync::decodeFrame(const QByteArray &payload)
   return doc.object();
 }
 
+QByteArray LayoutSync::canonicalLayoutBytes(const ScreenLayout &layout)
+{
+  QJsonArray screens;
+  for (const auto &s : layout.screens) {
+    screens.append(QJsonObject{{"device_id", s.deviceId}, {"x", s.x}, {"y", s.y}, {"w", s.w}, {"h", s.h}});
+  }
+  QByteArray out("litekvm-layout-v1|");
+  out.append(QByteArray::number(layout.rev));
+  out.append('|');
+  out.append(layout.updatedBy.toUtf8());
+  out.append('|');
+  out.append(QJsonDocument(screens).toJson(QJsonDocument::Compact));
+  return out;
+}
+
 QJsonObject LayoutSync::layoutToJson(const ScreenLayout &layout)
 {
   QJsonArray screens;
   for (const auto &s : layout.screens) {
     screens.append(QJsonObject{{"device_id", s.deviceId}, {"x", s.x}, {"y", s.y}, {"w", s.w}, {"h", s.h}});
   }
-  return QJsonObject{
+  QJsonObject obj{
       {"type", "LAYOUT_UPDATE"},
       {"rev", layout.rev},
       {"updated_by", layout.updatedBy},
       {"ts", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
       {"screens", screens}
   };
+  if (!layout.signature.isEmpty())
+    obj.insert("sig", QString::fromLatin1(layout.signature.toBase64()));
+  return obj;
 }
 
 std::optional<ScreenLayout> LayoutSync::layoutFromJson(const QJsonObject &obj)
@@ -92,6 +110,9 @@ std::optional<ScreenLayout> LayoutSync::layoutFromJson(const QJsonObject &obj)
     if (!r.deviceId.isEmpty())
       out.screens.push_back(r);
   }
+  const QString sigB64 = obj.value("sig").toString();
+  if (!sigB64.isEmpty())
+    out.signature = QByteArray::fromBase64(sigB64.toUtf8());
   if (out.rev < 0 || out.screens.empty())
     return std::nullopt;
   return out;
@@ -182,6 +203,7 @@ void LayoutSync::publish(ScreenLayout layout)
   // rev must be strictly greater than anything we've seen
   layout.rev = qMax(m_lastRev + 1, layout.rev);
   layout.updatedBy = m_self.deviceId();
+  layout.signature = m_self.sign(canonicalLayoutBytes(layout));
   applyIncoming(layout);
   broadcast(layoutToJson(layout));
 }
@@ -262,11 +284,22 @@ void LayoutSync::onReadyRead()
       auto incoming = layoutFromJson(*msg);
       if (!incoming)
         continue;
-      // When a trust store is attached, ignore updates claiming to originate
-      // from an unpaired device. (Note: strong wire authentication still
-      // requires mutual TLS / signed frames.)
-      if (m_trust && incoming->updatedBy != m_self.deviceId() && !m_trust->contains(incoming->updatedBy))
-        continue;
+      // When a trust store is attached, require a valid Ed25519 signature from
+      // a paired device (or ourselves). This prevents spoofed device_id updates.
+      if (m_trust) {
+        QByteArray pubkey;
+        if (incoming->updatedBy == m_self.deviceId()) {
+          pubkey = QByteArray(
+              reinterpret_cast<const char *>(m_self.publicKey().data()), qsizetype(m_self.publicKey().size())
+          );
+        } else if (const auto trusted = m_trust->find(incoming->updatedBy)) {
+          pubkey = trusted->pubkey;
+        } else {
+          continue;
+        }
+        if (!DeviceIdentity::verifySignature(pubkey, canonicalLayoutBytes(*incoming), incoming->signature))
+          continue;
+      }
       const bool accepted = applyIncoming(*incoming);
       if (accepted) {
         // flood to other peers (skip sender to avoid echo)

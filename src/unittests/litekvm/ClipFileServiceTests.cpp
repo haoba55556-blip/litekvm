@@ -656,6 +656,71 @@ private Q_SLOTS:
     client.stop();
   }
 
+  void spoofedDeviceIdWithoutKeyIsRejected()
+  {
+    Node serverNode, trustedClient, attacker;
+    QVERIFY(serverNode.init());
+    QVERIFY(trustedClient.init());
+    QVERIFY(attacker.init());
+    pairTrust(serverNode, trustedClient);
+
+    ClipFileService server(*serverNode.identity, *serverNode.store);
+    QStringList serverLog;
+    QSemaphore serverRejected;
+    connect(&server, &ClipFileService::errorOccurred, [&](const QString &msg) {
+      serverLog << msg;
+      serverRejected.release();
+    });
+    QVERIFY(server.listen(0));
+
+    QTcpSocket raw;
+    raw.connectToHost(QStringLiteral("127.0.0.1"), server.serverPort());
+    QVERIFY(raw.waitForConnected(5000));
+
+    // Send CALP_HELLO claiming the paired device_id with a valid-length nonce
+    const QJsonObject hello{
+        {QStringLiteral("type"), QStringLiteral("CALP_HELLO")},
+        {QStringLiteral("proto"), ClipFileService::protocolVersion()},
+        {QStringLiteral("device_id"), trustedClient.identity->deviceId()},
+        {QStringLiteral("name"), QStringLiteral("spoofed")},
+        {QStringLiteral("platform"), QStringLiteral("win")},
+        {QStringLiteral("nonce_c"), QString::fromLatin1(QByteArray(32, char(0x42)).toHex())},
+    };
+    raw.write(ClipFileService::encodeFrame(hello));
+    raw.flush();
+
+    // Wait for CALP_HELLO_OK
+    QElapsedTimer timer;
+    timer.start();
+    while (raw.bytesAvailable() < 2 && timer.elapsed() < 5000)
+      QTest::qWait(20);
+    QVERIFY(raw.bytesAvailable() >= 2);
+    const QByteArray hdr = raw.read(2);
+    const int len = (quint8(hdr[0]) << 8) | quint8(hdr[1]);
+    while (raw.bytesAvailable() < len && timer.elapsed() < 5000)
+      QTest::qWait(20);
+    const auto okObj = ClipFileService::decodeFrame(raw.read(len));
+    QVERIFY(okObj.has_value());
+    QCOMPARE(okObj->value(QStringLiteral("type")).toString(), QStringLiteral("CALP_HELLO_OK"));
+
+    // Reply with attacker's signature instead of trustedClient's key
+    const QByteArray badSig = attacker.identity->sign(QByteArrayLiteral("wrong-key"));
+    const QJsonObject auth{
+        {QStringLiteral("type"), QStringLiteral("CALP_HELLO_AUTH")},
+        {QStringLiteral("proto"), ClipFileService::protocolVersion()},
+        {QStringLiteral("sig_c"), QString::fromLatin1(badSig.toBase64())},
+    };
+    raw.write(ClipFileService::encodeFrame(auth));
+    raw.flush();
+
+    QVERIFY2(spin(serverRejected, serverLog, 5000), qPrintable(serverLog.join(QStringLiteral(" | "))));
+    QVERIFY(serverLog.join(QStringLiteral(" ")).contains(QStringLiteral("AUTH_FAILED")));
+    QVERIFY(!server.hasPeer());
+
+    raw.disconnectFromHost();
+    server.stop();
+  }
+
 private:
   /// Spins the event loop until @p sem is released (or the timeout expires).
   static bool spin(QSemaphore &sem, const QStringList &log, int timeoutMs = 20000)
